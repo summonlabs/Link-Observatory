@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -79,8 +80,17 @@ class TransportServer {
   [[nodiscard]] std::string bound_address() const;
 
  private:
+  /// A connection's thread and whether it has finished, so that finished
+  /// threads are joined without waiting for live ones.
+  struct ConnectionThread {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> finished;
+  };
+
   void handle_connection(std::intptr_t socket);
   void wake_accept_loop();
+  void reap_finished_connections();
+  void forget_connection(std::intptr_t socket);
 
   Observatory& observatory_;
   ServerOptions options_;
@@ -92,7 +102,11 @@ class TransportServer {
   std::atomic<std::uint64_t> total_connections_{0};
   ServerStatistics stats_{};
   mutable TrackedLock stats_lock_{LockClass::Transport};
-  std::vector<std::thread> connection_threads_{};
+  std::vector<ConnectionThread> connection_threads_{};
+  /// Sockets a connection thread is serving; request_stop() shuts them down.
+  /// Registration and stopping are ordered by this lock.
+  mutable TrackedLock live_lock_{LockClass::Transport};
+  std::set<std::intptr_t> live_sockets_{};
 };
 
 }  // namespace linkobs

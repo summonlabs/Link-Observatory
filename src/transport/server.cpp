@@ -10,6 +10,16 @@
 #include "linkobs/ingest/codec.hpp"
 #include "transport/socket.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace linkobs {
 namespace {
 
@@ -24,6 +34,37 @@ constexpr std::size_t kMaxConsecutiveAcceptFailures = 64U;
   }
   return Status::success();
 }
+
+#if defined(_WIN32)
+// Replaces `to` with `from`. While a reader has either file open (an
+// inspection, an antivirus or indexing scan) the replacement fails until the
+// reader closes it, so it is retried for a bounded time (about 2 s). A
+// directory in the way is not transient and fails at once. std::rename never
+// replaces an existing file on Windows; like it, the move is not written
+// through.
+[[nodiscard]] bool replace_path(const std::string& from, const std::string& to) {
+  for (int attempt = 0;; ++attempt) {
+    if (::MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0) {
+      return true;
+    }
+    const DWORD error = ::GetLastError();
+    const DWORD attributes = ::GetFileAttributesA(to.c_str());
+    const bool directory =
+        attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool transient = (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
+                            error == ERROR_LOCK_VIOLATION) &&
+                           !directory;
+    if (!transient || attempt >= 100) {
+      return false;
+    }
+    ::Sleep(20);
+  }
+}
+#else
+[[nodiscard]] bool replace_path(const std::string& from, const std::string& to) {
+  return std::rename(from.c_str(), to.c_str()) == 0;
+}
+#endif
 
 [[nodiscard]] Status write_port_file(const std::string& path, std::uint16_t port) {
   const std::string temporary = path + ".tmp";
@@ -40,7 +81,8 @@ constexpr std::size_t kMaxConsecutiveAcceptFailures = 64U;
       return Status::of(StatusCode::IoError, "port file could not be written");
     }
   }
-  if (std::rename(temporary.c_str(), path.c_str()) != 0) {
+  // A port file left by an earlier run is replaced.
+  if (!replace_path(temporary, path)) {
     return Status::of(StatusCode::IoError, "port file could not be moved into place");
   }
   return Status::success();
@@ -93,9 +135,9 @@ TransportServer::TransportServer(Observatory& observatory, ServerOptions options
 
 TransportServer::~TransportServer() {
   request_stop();
-  for (std::thread& thread : connection_threads_) {
-    if (thread.joinable()) {
-      thread.join();
+  for (ConnectionThread& connection : connection_threads_) {
+    if (connection.thread.joinable()) {
+      connection.thread.join();
     }
   }
   if (listener_ != -1) {
@@ -135,8 +177,15 @@ Status TransportServer::listen() {
       continue;
     }
     int reuse = 1;
+#if defined(_WIN32)
+    // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+    // listening; exclusive use makes that second bind fail instead.
+    ::setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&reuse),
+                 static_cast<int>(sizeof(reuse)));
+#else
     ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
                  static_cast<int>(sizeof(reuse)));
+#endif
     if (::bind(socket, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) == 0 &&
         ::listen(socket, static_cast<int>(options_.listen_backlog)) == 0) {
       break;
@@ -181,8 +230,35 @@ std::string TransportServer::bound_address() const {
 }
 
 void TransportServer::request_stop() {
-  stop_requested_.store(true, std::memory_order_relaxed);
+  {
+    std::lock_guard<TrackedLock> guard(live_lock_);
+    stop_requested_.store(true, std::memory_order_relaxed);
+    // Connection threads wait in a receive with no deadline, so serve() waited
+    // in its joins until every idle client left. Their receives end here.
+    for (const std::intptr_t socket : live_sockets_) {
+      net::interrupt_socket(static_cast<net::SocketHandle>(socket));
+    }
+  }
   wake_accept_loop();
+}
+
+void TransportServer::forget_connection(std::intptr_t socket) {
+  // Delisted before the socket closes, so request_stop() never touches a
+  // handle that has been closed or reused.
+  std::lock_guard<TrackedLock> guard(live_lock_);
+  live_sockets_.erase(socket);
+}
+
+void TransportServer::reap_finished_connections() {
+  auto connection = connection_threads_.begin();
+  while (connection != connection_threads_.end()) {
+    if (connection->finished->load(std::memory_order_acquire)) {
+      connection->thread.join();
+      connection = connection_threads_.erase(connection);
+    } else {
+      ++connection;
+    }
+  }
 }
 
 void TransportServer::wake_accept_loop() {
@@ -262,31 +338,45 @@ Status TransportServer::serve() {
       net::close_socket(accepted);
       continue;
     }
+    bool stopping = false;
+    {
+      // Checked under the lock request_stop() takes: a connection is either
+      // listed before request_stop() shuts the listed sockets down, or not
+      // served at all.
+      std::lock_guard<TrackedLock> guard(live_lock_);
+      stopping = stop_requested_.load(std::memory_order_relaxed);
+      if (!stopping) {
+        live_sockets_.insert(static_cast<std::intptr_t>(accepted));
+      }
+    }
+    if (stopping) {
+      net::close_socket(accepted);
+      break;
+    }
     active_connections_.fetch_add(1U, std::memory_order_relaxed);
     {
       std::lock_guard<TrackedLock> guard(stats_lock_);
       stats_.connections_accepted += 1U;
     }
-    connection_threads_.emplace_back([this, accepted]() {
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    std::thread thread([this, accepted, finished]() {
       handle_connection(static_cast<std::intptr_t>(accepted));
       active_connections_.fetch_sub(1U, std::memory_order_relaxed);
-      std::lock_guard<TrackedLock> guard(stats_lock_);
-      stats_.connections_closed += 1U;
-    });
-    // Finished threads are reclaimed in bounded batches so that a long running
-    // server cannot accumulate thread handles without limit.
-    if (connection_threads_.size() >= options_.max_connections * 4U) {
-      for (std::thread& thread : connection_threads_) {
-        if (thread.joinable()) {
-          thread.join();
-        }
+      {
+        std::lock_guard<TrackedLock> guard(stats_lock_);
+        stats_.connections_closed += 1U;
       }
-      connection_threads_.clear();
-    }
+      finished->store(true, std::memory_order_release);
+    });
+    connection_threads_.push_back(ConnectionThread{std::move(thread), std::move(finished)});
+    // Finished threads are reclaimed so that a long running server cannot
+    // accumulate thread handles without limit. Only finished ones: joining a
+    // live connection here stopped the accept loop until that client left.
+    reap_finished_connections();
   }
-  for (std::thread& thread : connection_threads_) {
-    if (thread.joinable()) {
-      thread.join();
+  for (ConnectionThread& connection : connection_threads_) {
+    if (connection.thread.joinable()) {
+      connection.thread.join();
     }
   }
   connection_threads_.clear();
@@ -305,6 +395,7 @@ void TransportServer::handle_connection(std::intptr_t raw_socket) {
   std::string buffer;
   bool closed = false;
   bool finish = false;
+  bool stop_after_reply = false;
 
   while (!closed && !finish) {
     const Status received = net::receive_once(socket, buffer, closed);
@@ -402,7 +493,9 @@ void TransportServer::handle_connection(std::intptr_t raw_socket) {
           }
           response.type = FrameType::Pong;
           response.payload = "shutdown";
-          request_stop();
+          // Requested once the reply is sent: stopping shuts down every
+          // connection still being served, this one included.
+          stop_after_reply = true;
           finish = true;
           break;
         }
@@ -440,7 +533,11 @@ void TransportServer::handle_connection(std::intptr_t raw_socket) {
       }
     }
   }
+  forget_connection(raw_socket);
   net::close_socket(socket);
+  if (stop_after_reply) {
+    request_stop();
+  }
 }
 
 ServerStatistics TransportServer::statistics() const {

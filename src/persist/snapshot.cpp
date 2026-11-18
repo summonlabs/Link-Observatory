@@ -9,6 +9,16 @@
 #include "linkobs/persist/codec.hpp"
 #include "linkobs/version.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace linkobs {
 namespace {
 
@@ -59,8 +69,40 @@ constexpr std::uint32_t kMinimumReaderVersion = 1U;
   return std::remove(path.c_str()) == 0;
 }
 
+
+#if defined(_WIN32)
+// Replaces `to` with `from`. While a reader has either file open (an
+// inspection, an antivirus or indexing scan) the replacement fails until the
+// reader closes it, so it is retried for a bounded time (about 2 s). A
+// directory in the way is not transient and fails at once. std::rename never
+// replaces an existing file on Windows; like it, the move is not written
+// through.
+[[nodiscard]] bool replace_path(const std::string& from, const std::string& to) {
+  for (int attempt = 0;; ++attempt) {
+    if (::MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0) {
+      return true;
+    }
+    const DWORD error = ::GetLastError();
+    const DWORD attributes = ::GetFileAttributesA(to.c_str());
+    const bool directory =
+        attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool transient = (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
+                            error == ERROR_LOCK_VIOLATION) &&
+                           !directory;
+    if (!transient || attempt >= 100) {
+      return false;
+    }
+    ::Sleep(20);
+  }
+}
+#else
+[[nodiscard]] bool replace_path(const std::string& from, const std::string& to) {
+  return std::rename(from.c_str(), to.c_str()) == 0;
+}
+#endif
+
 [[nodiscard]] Status rename_file(const std::string& from, const std::string& to) {
-  if (std::rename(from.c_str(), to.c_str()) != 0) {
+  if (!replace_path(from, to)) {
     return Status::of(StatusCode::IoError, "snapshot rename failed");
   }
   return Status::success();

@@ -69,4 +69,8 @@ inline void close_socket(SocketHandle handle) noexcept {
 /// Receives once. Returns false when the peer closed cleanly.
 [[nodiscard]] Status receive_once(SocketHandle socket, std::string& buffer, bool& closed);
 
+/// Shuts down an open socket another thread may be blocked on and cancels its
+/// pending I/O, so a blocking receive on it returns. Does not close it.
+void interrupt_socket(SocketHandle socket) noexcept;
+
 }  // namespace linkobs::net

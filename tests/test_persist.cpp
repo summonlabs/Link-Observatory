@@ -1,8 +1,10 @@
 // Persistence and restart semantics.
 
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "support/fixtures.hpp"
@@ -357,6 +359,32 @@ LO_TEST(persist, revision_fencing_survives_a_restart) {
               static_cast<std::uint64_t>(1));
   const Status stopped = observatory.stop();
   (void)stopped;
+}
+
+LO_TEST(persist, a_snapshot_write_waits_for_a_reader_to_close) {
+  TempPath path{"snapshot-reader"};
+  (void)run_generation(path.path(), "inc-a", 1U, kBaseInstant, false);
+  const Policy policy = make_default_policy();
+  const SnapshotLoadResult first = read_snapshot(path.path(), policy);
+  LO_REQUIRE(first.ok);
+  bool reader_opened = false;
+  bool written = false;
+  {
+    // Another tool reading the state (an inspection, a scan) holds the snapshot
+    // open while the next write rotates it, and closes it shortly after.
+    std::ifstream reader(path.path(), std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread writer([&path, &first, &policy, &written] {
+      written = write_snapshot(path.path(), first.contents, policy).status.ok();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    writer.join();
+  }
+  LO_CHECK(reader_opened);
+  // The rotation waits for the reader instead of failing the write.
+  LO_CHECK(written);
+  LO_CHECK(read_snapshot(path.path(), policy).ok);
 }
 
 }  // namespace

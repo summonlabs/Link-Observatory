@@ -84,4 +84,18 @@ Status receive_once(SocketHandle socket, std::string& buffer, bool& closed) {
   return Status::success();
 }
 
+void interrupt_socket(SocketHandle socket) noexcept {
+  if (socket == kInvalidSocket) {
+    return;
+  }
+#ifdef _WIN32
+  ::shutdown(socket, SD_BOTH);
+  // shutdown() does not end a recv() another thread is already blocked in on
+  // Windows; cancelling the socket's pending I/O does.
+  (void)::CancelIoEx(reinterpret_cast<HANDLE>(socket), nullptr);
+#else
+  ::shutdown(socket, SHUT_RDWR);
+#endif
+}
+
 }  // namespace linkobs::net

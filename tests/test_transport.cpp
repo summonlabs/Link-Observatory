@@ -1,6 +1,10 @@
 // Transport: framing, corruption handling and a real loopback round trip.
 
+#include <atomic>
+#include <chrono>
+#include <fstream>
 #include <functional>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -313,6 +317,163 @@ LO_TEST(transport, the_server_refuses_to_listen_beyond_loopback_without_opt_in) 
   const Status listening = server.listen();
   LO_CHECK(!listening.ok());
   LO_CHECK_EQ(listening.code(), StatusCode::Rejected);
+}
+
+LO_TEST(transport, a_restarted_server_replaces_its_port_file) {
+  RuntimeConfig config = make_config({}, 1U);
+  auto clock = std::make_unique<ManualClock>(instant(kBaseInstant));
+  Observatory observatory(std::move(config), std::move(clock));
+  LO_REQUIRE(observatory.start().ok());
+  TempPath port_file{"restart-port-file"};
+  ServerOptions options{};
+  options.host = "127.0.0.1";
+  options.port = 0U;
+  options.connection_limit = 1U;
+  options.persist_on_close = false;
+  options.port_file = port_file.path();
+  {
+    TransportServer first(observatory, options);
+    LO_REQUIRE(first.listen().ok());
+  }
+  // A restarted server with the same port file replaces the one the previous
+  // run left behind.
+  TransportServer second(observatory, options);
+  LO_CHECK(second.listen().ok());
+  std::ifstream stream(port_file.path());
+  std::string recorded;
+  std::getline(stream, recorded);
+  stream.close();
+  LO_CHECK_EQ(recorded, std::to_string(second.bound_port()));
+  const Status stopped = observatory.stop();
+  (void)stopped;
+}
+
+LO_TEST(transport, a_second_listener_cannot_take_a_listening_port) {
+  RuntimeConfig config = make_config({}, 1U);
+  auto clock = std::make_unique<ManualClock>(instant(kBaseInstant));
+  Observatory observatory(std::move(config), std::move(clock));
+  LO_REQUIRE(observatory.start().ok());
+  ServerOptions options{};
+  options.host = "127.0.0.1";
+  options.port = 0U;
+  options.connection_limit = 1U;
+  options.persist_on_close = false;
+  TransportServer first(observatory, options);
+  LO_REQUIRE(first.listen().ok());
+  ServerOptions taken = options;
+  taken.port = first.bound_port();
+  TransportServer second(observatory, taken);
+  // Two observatories must never share one listening port: the second bind fails.
+  LO_CHECK(!second.listen().ok());
+  const Status stopped = observatory.stop();
+  (void)stopped;
+}
+
+LO_TEST(transport, stopping_does_not_wait_for_an_idle_client) {
+  RuntimeConfig config = make_config({}, 1U);
+  auto clock = std::make_unique<ManualClock>(instant(kBaseInstant));
+  Observatory observatory(std::move(config), std::move(clock));
+  LO_REQUIRE(observatory.start().ok());
+  ServerOptions options{};
+  options.host = "127.0.0.1";
+  options.port = 0U;
+  options.persist_on_close = false;
+  TransportServer server(observatory, options);
+  LO_REQUIRE(server.listen().ok());
+
+  std::promise<void> served;
+  std::future<void> done = served.get_future();
+  std::thread server_thread([&server, &served]() {
+    const Status result = server.serve();
+    (void)result;
+    served.set_value();
+  });
+
+  // One completed request proves a connection thread serves this client; the
+  // thread then waits in a receive for the client's next frame.
+  TransportClient client{};
+  const Status connected = client.connect("127.0.0.1", server.bound_port());
+  std::string response;
+  const Status answered = connected.ok() ? client.ping(response) : connected;
+
+  // Stopped with the client still connected and idle; closing the client
+  // afterwards releases a serve() that is still waiting on it.
+  server.request_stop();
+  const bool returned = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  client.close();
+  server_thread.join();
+  LO_CHECK(connected.ok());
+  LO_CHECK(answered.ok());
+  // Stopping ends the connection thread's receive. Connection threads read
+  // without a timeout, so serve() otherwise waited until the idle client left.
+  LO_CHECK(returned);
+  const Status stopped = observatory.stop();
+  (void)stopped;
+}
+
+LO_TEST(transport, a_long_lived_client_does_not_stall_the_accept_loop) {
+  RuntimeConfig config = make_config({}, 1U);
+  auto clock = std::make_unique<ManualClock>(instant(kBaseInstant));
+  Observatory observatory(std::move(config), std::move(clock));
+  LO_REQUIRE(observatory.start().ok());
+  ServerOptions options{};
+  options.host = "127.0.0.1";
+  options.port = 0U;
+  options.max_connections = 2U;
+  options.persist_on_close = false;
+  TransportServer server(observatory, options);
+  LO_REQUIRE(server.listen().ok());
+  std::thread server_thread([&server]() {
+    const Status result = server.serve();
+    (void)result;
+  });
+
+  // A client that stays connected for the whole test.
+  TransportClient held{};
+  const Status held_connected = held.connect("127.0.0.1", server.bound_port());
+  std::string response;
+  const Status held_answered = held_connected.ok() ? held.ping(response) : held_connected;
+
+  // Short visits, one after another, well past the max_connections * 4
+  // threads at which the accept loop reclaimed connection threads.
+  static constexpr std::uint64_t kVisits = 12U;
+  std::atomic<std::uint64_t> answered{0};
+  std::promise<void> visited;
+  std::future<void> done = visited.get_future();
+  std::thread visitors([&server, &answered, &visited]() {
+    for (std::uint64_t visit = 0; visit < kVisits; ++visit) {
+      TransportClient visitor{};
+      std::string reply;
+      if (visitor.connect("127.0.0.1", server.bound_port()).ok() && visitor.ping(reply).ok()) {
+        answered.fetch_add(1U);
+      }
+      visitor.close();
+      // The next visit starts once the server has finished this one, so the
+      // visits never meet the connection limit. Bounded, not a pass condition.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (server.statistics().connections_closed < visit + 1U &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    visited.set_value();
+  });
+
+  const bool finished = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  // Closing the held client releases an accept loop that is waiting on it.
+  held.close();
+  visitors.join();
+  server.request_stop();
+  server_thread.join();
+  LO_CHECK(held_connected.ok());
+  LO_CHECK(held_answered.ok());
+  // Only finished connection threads are reclaimed. The accept loop joined
+  // every thread once there were max_connections * 4 of them, the held
+  // client's too, and accepted nobody until that client left.
+  LO_CHECK(finished);
+  LO_CHECK_EQ(answered.load(), kVisits);
+  const Status stopped = observatory.stop();
+  (void)stopped;
 }
 
 }  // namespace
