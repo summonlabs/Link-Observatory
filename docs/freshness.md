@@ -81,6 +81,11 @@ current evidence; it is counted, attributed to a reason, and dropped.
 | `authority-downgrade` | A lower-authority source trying to replace newer higher-authority evidence. |
 | `store-full` | The bounded evidence store is at capacity. |
 
+A refused revision was received, so it is not a missing one: when it follows the
+stream without a gap, the next accepted revision does not open one either. The
+topology generation, the scope of a source and an implicit link only change with
+an accepted observation.
+
 A revision gap is not a fence: the record is accepted and the affected slot is
 marked `incomplete` for `derivation_window`, which makes derived values
 unavailable without discarding the accepted samples.

@@ -1,5 +1,6 @@
 #include "linkobs/transport/server.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -158,6 +159,13 @@ Status TransportServer::listen() {
   if (options_.max_connections == 0U) {
     return Status::of(StatusCode::InvalidArgument, "max_connections must be positive");
   }
+  const Limits& limits = observatory_.config().policy.limits;
+  if (options_.max_connections > limits.max_transport_connections) {
+    return Status::of(StatusCode::OutOfRange, "max_connections exceeds the configured bound");
+  }
+  if (options_.max_payload_bytes > limits.max_transport_payload_bytes) {
+    return Status::of(StatusCode::OutOfRange, "max_payload_bytes exceeds the configured bound");
+  }
 
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
@@ -270,8 +278,13 @@ void TransportServer::wake_accept_loop() {
   if (!listening_.load(std::memory_order_relaxed) || listener_ == -1) {
     return;
   }
-  if (!net::is_loopback_host(options_.host)) {
-    return;
+  // A listener on every address is reached over loopback, any other one on the
+  // address it is bound to.
+  std::string host = options_.host;
+  if (host.empty() || host == "0.0.0.0") {
+    host = "127.0.0.1";
+  } else if (host == "::") {
+    host = "::1";
   }
   const std::string service = to_dec(static_cast<std::uint64_t>(bound_port_));
   addrinfo hints{};
@@ -279,7 +292,7 @@ void TransportServer::wake_accept_loop() {
   hints.ai_socktype = SOCK_STREAM;
   hints.ai_flags = AI_NUMERICSERV;
   addrinfo* resolved = nullptr;
-  if (::getaddrinfo(options_.host.c_str(), service.c_str(), &hints, &resolved) != 0 ||
+  if (::getaddrinfo(host.c_str(), service.c_str(), &hints, &resolved) != 0 ||
       resolved == nullptr) {
     return;
   }
@@ -303,6 +316,7 @@ Status TransportServer::serve() {
     return Status::of(StatusCode::Internal, "server is not listening");
   }
   std::size_t consecutive_failures = 0;
+  Status outcome = Status::success();
   while (!stop_requested_.load(std::memory_order_relaxed)) {
     if (options_.connection_limit != 0U &&
         total_connections_.load(std::memory_order_relaxed) >= options_.connection_limit) {
@@ -319,6 +333,7 @@ Status TransportServer::serve() {
       }
       ++consecutive_failures;
       if (consecutive_failures >= kMaxConsecutiveAcceptFailures) {
+        outcome = net::last_socket_error("accept");
         break;
       }
       continue;
@@ -387,7 +402,7 @@ Status TransportServer::serve() {
       return result.status;
     }
   }
-  return Status::success();
+  return outcome;
 }
 
 void TransportServer::handle_connection(std::intptr_t raw_socket) {
@@ -446,24 +461,31 @@ void TransportServer::handle_connection(std::intptr_t raw_socket) {
         }
         case FrameType::PushRecords: {
           ParseOutcome outcome = parse_batch(decoded.frame.payload, observatory_.config().policy);
-          std::size_t submitted = 0;
-          if (outcome.ok()) {
-            // Wait until the records are in the store before acknowledging, so a
-            // client that queries immediately after a push sees its own write.
-            auto completion = std::make_shared<BatchCompletion>();
-            outcome.batch.on_applied = [completion]() { completion->signal(); };
-            const Status applied = observatory_.submit_batch(std::move(outcome.batch));
-            if (!applied.ok()) {
-              response.type = FrameType::ErrorReport;
-              response.payload = error_payload(applied);
-              break;
-            }
-            completion->wait();
-            submitted = 1U;
+          if (!outcome.ok()) {
+            // Nothing of the push was applied, and the client has to know.
+            response.type = FrameType::ErrorReport;
+            response.payload = error_payload(outcome.status);
+            break;
           }
+          const auto submitted = static_cast<std::uint64_t>(
+              std::count_if(outcome.batch.records.begin(), outcome.batch.records.end(),
+                            [](const ParsedRecord& record) {
+                              return record.kind == ParsedRecord::Kind::Observation;
+                            }));
+          // Wait until the records are in the store before acknowledging, so a
+          // client that queries immediately after a push sees its own write.
+          auto completion = std::make_shared<BatchCompletion>();
+          outcome.batch.on_applied = [completion]() { completion->signal(); };
+          const Status applied = observatory_.submit_batch(std::move(outcome.batch));
+          if (!applied.ok()) {
+            response.type = FrameType::ErrorReport;
+            response.payload = error_payload(applied);
+            break;
+          }
+          completion->wait();
           response.type = FrameType::PushAck;
           response.payload = std::string{"records="} +
-                             to_dec(static_cast<std::uint64_t>(submitted)) + " rejected=" +
+                             to_dec(submitted) + " rejected=" +
                              to_dec(static_cast<std::uint64_t>(outcome.rejected));
           for (const std::string& error : outcome.errors) {
             response.payload.push_back('\n');
@@ -513,12 +535,19 @@ void TransportServer::handle_connection(std::intptr_t raw_socket) {
       }
 
       std::string encoded;
-      const Status status =
-          encode_frame(response, options_.max_payload_bytes, encoded);
+      Status status = encode_frame(response, options_.max_payload_bytes, encoded);
       if (!status.ok()) {
-        std::lock_guard<TrackedLock> guard(stats_lock_);
-        stats_.protocol_errors += 1U;
-        break;
+        {
+          std::lock_guard<TrackedLock> guard(stats_lock_);
+          stats_.protocol_errors += 1U;
+        }
+        // The client waits for an answer, so it gets the reason instead.
+        status = encode_frame(Frame{FrameType::ErrorReport, 0, error_payload(status)},
+                              options_.max_payload_bytes, encoded);
+        if (!status.ok()) {
+          finish = true;
+          break;
+        }
       }
       const Status sent = net::send_all(socket, encoded);
       if (!sent.ok()) {

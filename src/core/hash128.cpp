@@ -84,7 +84,7 @@ void HashBuilder::add_raw(const void* data, std::size_t size) noexcept {
 }
 
 void HashBuilder::add_bytes(std::string_view bytes) noexcept {
-  add_u64(static_cast<std::uint64_t>(bytes.size()));
+  add_u64(bytes.size());
   add_raw(bytes.data(), bytes.size());
 }
 

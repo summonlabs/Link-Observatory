@@ -201,7 +201,7 @@ LO_TEST(persist, a_restored_runtime_reports_the_totals_it_restored) {
   LO_CHECK_EQ(stats.records_accepted, loaded.contents.total_accepted);
   LO_CHECK_EQ(stats.records_fenced, loaded.contents.total_fenced);
   LO_CHECK_EQ(stats.transitions_recorded,
-              static_cast<std::uint64_t>(loaded.contents.transitions.size()));
+              loaded.contents.transitions.size());
   LO_CHECK(stats.records_accepted > 0U);
 
   // Counters that describe this process rather than the observed system stay at

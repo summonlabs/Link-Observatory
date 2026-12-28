@@ -76,12 +76,21 @@ struct SnapshotWriteResult {
                                                  const SnapshotContents& contents,
                                                  const Policy& policy);
 
+/// Writes like write_snapshot, but leaves the backup alone. For a state that was
+/// recovered from the backup: the damaged file must not take its place, because
+/// the backup is the only good copy until the new file is there.
+[[nodiscard]] SnapshotWriteResult replace_damaged_snapshot(const std::string& path,
+                                                           const SnapshotContents& contents,
+                                                           const Policy& policy);
+
 struct SnapshotLoadResult {
   bool ok{false};
   Status status{};
   bool recovered_from_backup{false};
   bool integrity_verified{false};
   bool primary_failed{false};
+  /// Why the primary file was not used, when the backup was.
+  StatusCode primary_code{StatusCode::Ok};
   std::string detail{};
   std::size_t bytes_read{0};
   SnapshotContents contents{};

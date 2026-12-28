@@ -47,6 +47,9 @@ void fail(std::string_view message, const char* file, int line);
 /// Returns the process exit code: 0 when everything passed.
 int run_all(const std::vector<std::string>& filters);
 
+/// Runs the one test with this name. Returns 2 when there is none.
+int run_case(std::string_view name);
+
 [[nodiscard]] std::string format_message(std::string_view text, std::uint64_t value);
 
 }  // namespace linkobs::test

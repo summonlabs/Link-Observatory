@@ -102,7 +102,8 @@ Ingest path:
       -> ingest::parse_batch                 (strict per-line grammar, bounded)
       -> Batch                               (records + optional completion)
       -> Observatory::submit_batch
-           declarations                      applied synchronously under the state lock
+           declarations                      applied synchronously under the state lock, after
+                                             every observation submitted before them
            observations                      routed by source name hash to a worker
       -> Observatory::apply_batch             (state lock held)
            -> LinkRegistry                   declarations, source authority, generation currency

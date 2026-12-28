@@ -11,6 +11,9 @@ Status validate(const RuntimeConfig& config) {
   if (config.queue_depth == 0U) {
     return Status::of(StatusCode::InvalidArgument, "queue depth must be positive");
   }
+  if (config.queue_depth > config.policy.limits.max_ingest_queue_depth) {
+    return Status::of(StatusCode::OutOfRange, "queue depth exceeds the configured bound");
+  }
   if (config.runtime_name.empty() || config.runtime_name.size() > 128U) {
     return Status::of(StatusCode::InvalidArgument, "runtime name must be 1..128 bytes");
   }

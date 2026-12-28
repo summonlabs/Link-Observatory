@@ -108,6 +108,10 @@ class Observatory {
   [[nodiscard]] TimePoint now() const;
 
  private:
+  /// Declarations change how later observations are judged, so they never
+  /// overtake observations that were submitted before them.
+  void settle_submitted();
+  void refuse_observation_locked(const Observation& observation, FenceReason reason);
   [[nodiscard]] Status apply_record_locked(const ParsedRecord& record);
   void apply_observation_locked(const ObservationDecl& declaration);
   void refresh_classification_locked(LinkId link, TimePoint now);
@@ -124,6 +128,9 @@ class Observatory {
   std::unique_ptr<WorkerPool> workers_;
 
   mutable TrackedLock state_lock_{LockClass::ObservatoryState};
+  /// Orders the writers of the snapshot file. Taken before the state lock, which
+  /// is only held to collect the contents: ingest and queries go on during I/O.
+  TrackedLock persist_lock_{LockClass::RuntimeLifecycle};
   std::map<LinkId, LinkState> observed_states_{};
   std::map<LinkId, std::string> last_oper_text_{};
   std::map<LinkId, std::string> last_admin_text_{};
@@ -132,6 +139,8 @@ class Observatory {
   bool started_{false};
   bool restored_{false};
   bool loaded_from_backup_{false};
+  /// The file at the snapshot path was unusable when the state was loaded.
+  bool snapshot_damaged_{false};
   std::string load_detail_{};
 };
 

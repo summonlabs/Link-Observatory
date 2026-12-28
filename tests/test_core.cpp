@@ -143,7 +143,7 @@ LO_TEST(core, text_parsers_are_strict) {
 
 LO_TEST(core, decimal_formatting_is_locale_independent) {
   LO_CHECK_EQ(to_dec(static_cast<std::uint64_t>(0)), std::string("0"));
-  LO_CHECK_EQ(to_dec(static_cast<std::uint64_t>(18446744073709551615ULL)),
+  LO_CHECK_EQ(to_dec(std::uint64_t{18446744073709551615ULL}),
               std::string("18446744073709551615"));
   LO_CHECK_EQ(to_dec(std::numeric_limits<std::int64_t>::min()),
               std::string("-9223372036854775808"));

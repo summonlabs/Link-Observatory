@@ -83,7 +83,7 @@ class SplitMix64 {
   for (std::uint64_t index = 0; index < records; ++index) {
     const std::uint64_t link = index % links;
     const std::uint64_t source = index % sources;
-    const std::size_t slot = static_cast<std::size_t>(link * sources + source);
+    const std::size_t slot = link * sources + source;
     octets[slot] += 1000000U + random.bounded(1000000U);
     revision[static_cast<std::size_t>(source)] += 1U;
     observed += 1000000;

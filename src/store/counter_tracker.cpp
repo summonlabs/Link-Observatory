@@ -1,5 +1,7 @@
 #include "linkobs/store/counter_tracker.hpp"
 
+#include "linkobs/domain/evidence.hpp"
+
 #include <limits>
 
 #include "linkobs/core/checked.hpp"
@@ -41,7 +43,9 @@ ContinuityOutcome observe_counter(CounterContinuity& state, const CounterSample&
         outcome.sequence_gap = true;
         state.gap_count += 1U;
       }
-      if (sample.reading.reset_declared) {
+      if (sample.reading.reset_declared || sample.reading.width != baseline.reading.width) {
+        // A counter that changed its width is another counter: neither a step
+        // nor a wrap can be computed across the change.
         outcome.discontinuity = CounterDiscontinuity::Reset;
       } else if (sample.reading.raw >= baseline.reading.raw) {
         outcome.delta = sample.reading.raw - baseline.reading.raw;
@@ -82,15 +86,10 @@ ContinuityOutcome observe_counter(CounterContinuity& state, const CounterSample&
 Freshness classify_sample_freshness(const CounterSample& sample,
                                      TimePoint now,
                                      const FreshnessPolicy& policy) noexcept {
-  const Checked<Duration> observed = difference(now, sample.observed_at);
-  const Checked<Duration> received = difference(now, sample.received_at);
-  Nanos effective = 0;
-  if (observed.ok && !observed.value.is_negative()) {
-    effective = observed.value.nanos();
-  }
-  if (received.ok && !received.value.is_negative() && received.value.nanos() > effective) {
-    effective = received.value.nanos();
-  }
+  bool ahead = false;
+  const Nanos observed = age_at(sample.observed_at, now, ahead).nanos();
+  const Nanos received = age_at(sample.received_at, now, ahead).nanos();
+  const Nanos effective = observed > received ? observed : received;
   if (effective <= policy.fresh_within.nanos()) {
     return Freshness::Fresh;
   }
@@ -143,7 +142,8 @@ DeltaResult derive_delta(const DerivationRequest& request) noexcept {
   result.window = span.value;
 
   std::uint64_t delta = 0;
-  if (request.current.reading.reset_declared) {
+  if (request.current.reading.reset_declared ||
+      request.current.reading.width != request.previous.reading.width) {
     result.discontinuity = CounterDiscontinuity::Reset;
     result.fault = DerivationFault::CounterReset;
     return result;

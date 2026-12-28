@@ -22,9 +22,12 @@ int run_ingest(const Context& context) {
   }
 
   RuntimeConfig config = make_config(context, db, true, persist);
-  config.workers = context.options.has("workers")
-                       ? static_cast<std::size_t>(context.options.get_u64("workers", 1U))
-                       : 0U;
+  ParseOutcome outcome = parse_batch(*text, config.policy);
+  if (!outcome.ok()) {
+    // Nothing of the input is applied, so nothing is opened for it either.
+    std::cerr << "error: " << outcome.status.to_string() << "\n";
+    return exit_code_for(outcome.status.code());
+  }
   Observatory observatory(std::move(config), make_clock(context));
 
   const Status started = observatory.start();
@@ -33,17 +36,13 @@ int run_ingest(const Context& context) {
     return exit_code_for(started.code());
   }
 
-  ParseOutcome outcome = parse_batch(*text, observatory.config().policy);
-  std::size_t submitted = 0;
-  if (outcome.ok()) {
-    submitted = outcome.batch.records.size();
-    const Status applied = observatory.submit_batch(std::move(outcome.batch));
-    if (!applied.ok()) {
-      std::cerr << "error: " << applied.to_string() << "\n";
-      const Status stopped = observatory.stop();
-      (void)stopped;
-      return exit_code_for(applied.code());
-    }
+  const std::size_t submitted = outcome.batch.records.size();
+  const Status applied = observatory.submit_batch(std::move(outcome.batch));
+  if (!applied.ok()) {
+    std::cerr << "error: " << applied.to_string() << "\n";
+    const Status stopped = observatory.stop();
+    (void)stopped;
+    return exit_code_for(applied.code());
   }
 
   const Status stopped = observatory.stop();
@@ -60,7 +59,11 @@ int run_ingest(const Context& context) {
     std::cerr << "error: " << stopped.to_string() << "\n";
     return exit_code_for(stopped.code());
   }
-  if (outcome.rejected != 0U) {
+  if (stats.declarations_rejected != 0U) {
+    std::cerr << "error: " << stats.declarations_rejected
+              << " declarations contradict what is registered and were refused\n";
+  }
+  if (outcome.rejected != 0U || stats.declarations_rejected != 0U) {
     return static_cast<int>(ExitCode::Data);
   }
   return static_cast<int>(ExitCode::Ok);

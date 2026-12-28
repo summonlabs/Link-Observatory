@@ -1,6 +1,7 @@
 #include "linkobs/store/evidence_store.hpp"
 
 #include <algorithm>
+#include <iterator>
 
 #include "linkobs/core/text.hpp"
 
@@ -49,15 +50,34 @@ FenceReason EvidenceStore::fence_stream(const StreamState& state,
   return FenceReason::EpochBehind;
 }
 
+void EvidenceStore::note_refused(const Observation& observation) {
+  const auto slot = slots_.find(SlotKey{observation.link, observation.key});
+  if (slot != slots_.end()) {
+    slot->second.fenced += 1U;
+  }
+  const auto found = streams_.find(observation.provenance.source);
+  if (found == streams_.end() || !found->second.has_sequence ||
+      !(found->second.scope == scope_of(observation.provenance))) {
+    return;
+  }
+  StreamState& stream = found->second;
+  const std::uint64_t last = std::max(stream.last_sequence.value(), stream.refused_through);
+  if (observation.provenance.sequence.value() > last &&
+      observation.provenance.sequence.value() - last == 1U) {
+    stream.refused_through = last + 1U;
+  }
+}
+
 AcceptOutcome EvidenceStore::accept(const Observation& observation,
                                     const AcceptContext& context,
                                     TimePoint now) {
   AcceptOutcome outcome{};
 
-  const auto fence = [this, &outcome](FenceReason reason) {
+  const auto fence = [this, &outcome, &observation](FenceReason reason) {
     outcome.accepted = false;
     outcome.fence = reason;
     count_fence(reason);
+    note_refused(observation);
   };
 
   if (context.source == nullptr || !context.source->registered || context.source->retired) {
@@ -92,77 +112,81 @@ AcceptOutcome EvidenceStore::accept(const Observation& observation,
 
   StreamState& stream = stream_for(observation.provenance.source);
   const SequenceScope scope = scope_of(observation.provenance);
-  if (!stream.has_scope) {
-    stream.has_scope = true;
-    stream.scope = scope;
-    stream.scope_changes += 1U;
-    outcome.scope_changed = true;
-  } else if (!(stream.scope == scope)) {
+  // The stream moves on when the observation is accepted, not before: a refused
+  // one must neither retire the scope in force nor open a gap.
+  const bool new_scope = !stream.has_scope || !(stream.scope == scope);
+  if (stream.has_scope && new_scope) {
     const FenceReason stream_fence = fence_stream(stream, scope, observation.provenance.source);
     if (stream_fence != FenceReason::None) {
       stream.fenced += 1U;
       fence(stream_fence);
       return outcome;
     }
-    stream.retired_scopes.push_back(stream.scope);
-    while (stream.retired_scopes.size() > kMaxRetiredScopes) {
-      stream.retired_scopes.erase(stream.retired_scopes.begin());
-    }
-    stream.scope = scope;
-    stream.has_sequence = false;
-    stream.gap_open = false;
-    stream.scope_changes += 1U;
-    outcome.scope_changed = true;
   }
-
-  if (stream.has_sequence) {
+  bool revision_gap = false;
+  if (!new_scope && stream.has_sequence) {
+    const std::uint64_t revision = observation.provenance.sequence.value();
     if (observation.provenance.sequence == stream.last_sequence) {
-      if (observation.id == stream.last_observation) {
+      const bool duplicate = observation.id == stream.last_observation;
+      if (duplicate) {
         duplicates_ += 1U;
         outcome.duplicate = true;
-        stream.fenced += 1U;
-        fence(FenceReason::DuplicateObservation);
-        return outcome;
       }
       stream.fenced += 1U;
-      fence(FenceReason::RevisionReplay);
+      fence(duplicate ? FenceReason::DuplicateObservation : FenceReason::RevisionReplay);
       return outcome;
     }
-    const Checked<Sequence> expected = stream.last_sequence.next();
-    if (!expected.ok || observation.provenance.sequence.value() < stream.last_sequence.value()) {
+    if (revision < stream.last_sequence.value()) {
       stream.fenced += 1U;
       fence(FenceReason::RevisionReplay);
       return outcome;
     }
-    if (observation.provenance.sequence.value() > expected.value.value()) {
-      outcome.revision_gap = true;
-      stream.gap_open = true;
-      stream.gap_count += 1U;
-      revision_gaps_ += 1U;
-    }
+    const std::uint64_t known = std::max(stream.last_sequence.value(), stream.refused_through);
+    revision_gap = revision > known && revision - known > 1U;
   }
 
   const SlotKey slot_key{observation.link, observation.key};
   const auto existing = slots_.find(slot_key);
   if (existing != slots_.end()) {
-    for (auto it = existing->second.history.rbegin(); it != existing->second.history.rend();
-         ++it) {
-      if (it->observation.provenance.generation != observation.provenance.generation) {
-        continue;
-      }
-      if (it->authority > context.source->authority &&
-          it->observation.observed_at >= observation.observed_at) {
-        stream.fenced += 1U;
-        fence(FenceReason::AuthorityDowngrade);
-        return outcome;
-      }
-      break;
+    const std::vector<Evidence>& history = existing->second.history;
+    const bool downgrade =
+        std::any_of(history.begin(), history.end(), [&](const Evidence& held) {
+          return held.observation.provenance.generation == observation.provenance.generation &&
+                 held.authority > context.source->authority &&
+                 held.observation.observed_at >= observation.observed_at;
+        });
+    if (downgrade) {
+      stream.fenced += 1U;
+      fence(FenceReason::AuthorityDowngrade);
+      return outcome;
     }
   }
 
   if (slots_.size() >= policy_.limits.max_links * kMaxKeysPerLink && existing == slots_.end()) {
     fence(FenceReason::StoreFull);
     return outcome;
+  }
+
+  if (new_scope) {
+    if (stream.has_scope) {
+      stream.retired_scopes.push_back(stream.scope);
+      while (stream.retired_scopes.size() > kMaxRetiredScopes) {
+        stream.retired_scopes.erase(stream.retired_scopes.begin());
+      }
+    }
+    stream.has_scope = true;
+    stream.scope = scope;
+    stream.has_sequence = false;
+    stream.gap_open = false;
+    stream.refused_through = 0U;
+    stream.scope_changes += 1U;
+    outcome.scope_changed = true;
+  }
+  if (revision_gap) {
+    outcome.revision_gap = true;
+    stream.gap_open = true;
+    stream.gap_count += 1U;
+    revision_gaps_ += 1U;
   }
 
   Slot& slot = slot_for(observation.link, observation.key);
@@ -212,7 +236,19 @@ AcceptOutcome EvidenceStore::accept(const Observation& observation,
 
   slot.history.push_back(std::move(evidence));
   while (slot.history.size() > policy_.limits.max_evidence_per_key) {
-    slot.history.erase(slot.history.begin());
+    // The oldest record that its own source has replaced goes first. A source
+    // that reports often must not push out the only evidence of another one.
+    auto evicted = slot.history.begin();
+    for (auto it = slot.history.begin(); it != slot.history.end(); ++it) {
+      const SourceId owner = it->observation.provenance.source;
+      if (std::any_of(std::next(it), slot.history.end(), [&owner](const Evidence& later) {
+            return later.observation.provenance.source == owner;
+          })) {
+        evicted = it;
+        break;
+      }
+    }
+    slot.history.erase(evicted);
   }
   slot.accepted += 1U;
   total_accepted_ += 1U;
@@ -264,10 +300,29 @@ std::vector<EvaluatedEvidence> EvidenceStore::contenders(
     evaluated.provisional_confidence = derive_confidence(
         it->authority, evaluated.freshness, ConflictState::None, completeness_value);
     out.push_back(std::move(evaluated));
-
-    if (out.size() >= policy_.limits.max_contenders_per_key) {
-      break;
-    }
+  }
+  if (out.size() > policy_.limits.max_contenders_per_key) {
+    // The bound keeps the contenders that decide: usable before unusable, then
+    // by the documented order of winners.
+    std::stable_sort(out.begin(), out.end(),
+                     [](const EvaluatedEvidence& lhs, const EvaluatedEvidence& rhs) {
+                       if (lhs.eligible != rhs.eligible) {
+                         return lhs.eligible;
+                       }
+                       if (lhs.evidence.authority != rhs.evidence.authority) {
+                         return lhs.evidence.authority > rhs.evidence.authority;
+                       }
+                       const Observation& left = lhs.evidence.observation;
+                       const Observation& right = rhs.evidence.observation;
+                       if (!(left.observed_at == right.observed_at)) {
+                         return left.observed_at > right.observed_at;
+                       }
+                       if (!(left.received_at == right.received_at)) {
+                         return left.received_at > right.received_at;
+                       }
+                       return left.provenance.source < right.provenance.source;
+                     });
+    out.resize(policy_.limits.max_contenders_per_key);
   }
   return out;
 }
@@ -282,9 +337,10 @@ Completeness EvidenceStore::completeness(LinkId link,
   if (!found->second.has_gap) {
     return Completeness::Complete;
   }
-  const Checked<Duration> since = difference(now, found->second.last_gap_at);
-  if (since.ok && !since.value.is_negative() &&
-      since.value.nanos() <= policy_.thresholds.derivation_window.nanos()) {
+  // A clock that stepped back does not close the gap.
+  bool ahead = false;
+  if (age_at(found->second.last_gap_at, now, ahead).nanos() <=
+      policy_.thresholds.derivation_window.nanos()) {
     return Completeness::Incomplete;
   }
   return Completeness::Complete;

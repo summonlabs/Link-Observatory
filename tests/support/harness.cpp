@@ -6,8 +6,29 @@
 
 #include "linkobs/core/text.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace linkobs::test {
 namespace {
+
+// The processes a test starts end with the test program, however it ends.
+void bind_children_to_this_process() {
+#if defined(_WIN32)
+  const HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  ::AssignProcessToJobObject(job, ::GetCurrentProcess());
+#endif
+}
 
 std::vector<TestCase>& registry() {
   static std::vector<TestCase> instance;
@@ -78,7 +99,19 @@ std::string format_message(std::string_view text, std::uint64_t value) {
   return out;
 }
 
+int run_case(std::string_view name) {
+  const auto found = std::find_if(registry().begin(), registry().end(),
+                                  [name](const TestCase& test) { return test.name == name; });
+  if (found == registry().end()) {
+    return 2;
+  }
+  const TestCase only = *found;
+  registry().assign(1U, only);
+  return run_all({});
+}
+
 int run_all(const std::vector<std::string>& filters) {
+  bind_children_to_this_process();
   std::size_t passed = 0;
   std::size_t failed = 0;
   std::vector<std::string> failures;
@@ -128,6 +161,9 @@ int run_all(const std::vector<std::string>& filters) {
 }  // namespace linkobs::test
 
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string_view{argv[1]} == "--case") {
+    return linkobs::test::run_case(argv[2]);
+  }
   std::vector<std::string> filters;
   for (int index = 1; index < argc; ++index) {
     filters.emplace_back(argv[index]);

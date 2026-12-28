@@ -41,6 +41,10 @@ struct StreamState {
   Sequence last_sequence{};
   ObservationId last_observation{};
   bool gap_open{false};
+  /// Highest revision that followed the stream without a gap but was refused.
+  /// It was not lost, so the next accepted revision does not open a gap. Known
+  /// to this process only; it is not part of the snapshot.
+  std::uint64_t refused_through{0};
   std::vector<SequenceScope> retired_scopes{};
   std::uint64_t accepted{0};
   std::uint64_t fenced{0};
@@ -122,6 +126,10 @@ class EvidenceStore {
   [[nodiscard]] AcceptOutcome accept(const Observation& observation,
                                      const AcceptContext& context,
                                      TimePoint now);
+
+  /// Accounts for an observation that was refused, here or before it reached
+  /// the store: its slot counts it and its revision is not a missing one.
+  void note_refused(const Observation& observation);
 
   /// Evidence held for one slot, newest first, evaluated against the context.
   [[nodiscard]] std::vector<EvaluatedEvidence> contenders(LinkId link,

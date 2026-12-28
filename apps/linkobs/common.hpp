@@ -33,14 +33,14 @@ inline constexpr std::size_t kMaxInputBytes = 64U * 1024U * 1024U;
   config.snapshot_path = std::move(db_path);
   config.restore_on_start = restore;
   config.persist_on_stop = persist_on_stop;
-  config.workers = static_cast<std::size_t>(context.options.get_u64("workers", 0U));
-  config.queue_depth = static_cast<std::size_t>(context.options.get_u64("queue-depth", 1024U));
+  config.workers = context.options.get_u64("workers", 0U);
+  config.queue_depth = context.options.get_u64("queue-depth", 1024U);
   config.runtime_name = context.options.get_or("runtime-name", "link-observatory");
   config.incarnation_name = context.options.get_or("incarnation", "incarnation-0");
   config.policy = make_default_policy();
   const std::uint64_t max_links = context.options.get_u64("max-links", 0U);
   if (max_links != 0U) {
-    config.policy.limits.max_links = static_cast<std::size_t>(max_links);
+    config.policy.limits.max_links = max_links;
   }
   return config;
 }

@@ -46,6 +46,10 @@ class TransitionLog {
 
   [[nodiscard]] std::vector<TransitionEvent> for_link(LinkId link, std::size_t limit) const;
   [[nodiscard]] std::vector<TransitionEvent> recent(std::size_t limit) const;
+  /// Every retained event, oldest first. For the snapshot, not for a report.
+  [[nodiscard]] std::vector<TransitionEvent> retained() const;
+  /// Replaces the log with persisted events and the drops counted before them.
+  void restore(const std::vector<TransitionEvent>& events, std::uint64_t dropped);
   [[nodiscard]] std::size_t total_events() const noexcept { return total_records_; }
   [[nodiscard]] std::uint64_t dropped_events() const noexcept { return dropped_; }
   [[nodiscard]] std::size_t distinct_links() const noexcept { return per_link_.size(); }

@@ -156,7 +156,8 @@ instant of its most recent stream discontinuity and the discontinuity flag.
 1. the container is serialised and checked against `Limits::max_snapshot_bytes`,
 2. it is written to `<path>.tmp`,
 3. if `<path>` exists it is renamed to `<path>.prev` (any older `.prev` is
-   removed first),
+   removed first); a damaged `<path>` is left out, because `<path>.prev` is then
+   the only good copy,
 4. `<path>.tmp` is renamed to `<path>`.
 
 The previously good snapshot is therefore never overwritten in place. A crash
@@ -176,6 +177,9 @@ The reader fails closed. Any of the following makes the file unusable:
 * payload digest mismatch,
 * truncated payload, inner version mismatch, a collection count above its bound,
   an invalid enumeration value, or trailing bytes after the final total.
+
+A file that exists but cannot be opened is reported as an I/O error. It is
+neither an empty start nor a reason to go back to the older copy.
 
 When the primary file fails, the reader tries `<path>.prev` exactly once. A
 successful fallback is reported through `SnapshotLoadResult::recovered_from_backup`

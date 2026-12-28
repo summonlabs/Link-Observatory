@@ -65,7 +65,8 @@ Status LinkRegistry::register_link(const LinkFacts& facts, TimePoint now) {
     if (!merged.generation.valid()) {
       merged.generation = existing->second.entry.facts.generation;
     }
-    if (merged.generation != existing->second.entry.facts.generation) {
+    if (!existing->second.generations.has_generation ||
+        merged.generation != existing->second.generations.current_generation) {
       // A re-registration under a new generation is a topology change, not a
       // silent edit: it goes through the same fencing path as an observation.
       const GenerationObservation observation =

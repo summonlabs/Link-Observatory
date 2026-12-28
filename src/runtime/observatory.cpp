@@ -111,6 +111,9 @@ Status Observatory::start() {
 
   if (workers_ != nullptr) {
     const Status started = workers_->start([this](Batch&& batch) {
+      if (batch.records.empty()) {
+        return;
+      }
       std::lock_guard<TrackedLock> guard(state_lock_);
       stats_.batches_processed += 1U;
       for (const ParsedRecord& record : batch.records) {
@@ -129,10 +132,18 @@ Status Observatory::start() {
 }
 
 Status Observatory::stop() {
+  {
+    // Without a completed start there is nothing to stop, and above all no state
+    // that may replace the snapshot.
+    std::lock_guard<TrackedLock> guard(state_lock_);
+    if (!started_) {
+      return Status::success();
+    }
+  }
   if (workers_ != nullptr) {
     workers_->stop();
     std::lock_guard<TrackedLock> guard(state_lock_);
-    stats_.abandoned_batches += workers_->abandoned();
+    stats_.abandoned_batches = workers_->abandoned();
   }
 
   Status persisted = Status::success();
@@ -153,7 +164,15 @@ bool Observatory::started() const {
 
 TimePoint Observatory::now() const { return clock_->now(); }
 
+void Observatory::settle_submitted() {
+  if (workers_ == nullptr || workers_->on_worker_thread() || !workers_->running()) {
+    return;
+  }
+  workers_->settle();
+}
+
 Status Observatory::apply_source(const SourceDecl& declaration) {
+  settle_submitted();
   std::lock_guard<TrackedLock> guard(state_lock_);
   ParsedRecord record{};
   record.kind = ParsedRecord::Kind::Source;
@@ -162,6 +181,7 @@ Status Observatory::apply_source(const SourceDecl& declaration) {
 }
 
 Status Observatory::apply_link(const LinkDecl& declaration) {
+  settle_submitted();
   std::lock_guard<TrackedLock> guard(state_lock_);
   ParsedRecord record{};
   record.kind = ParsedRecord::Kind::Link;
@@ -196,53 +216,67 @@ Status Observatory::submit_batch(Batch batch) {
     return apply_batch(batch);
   }
 
-  std::map<std::size_t, Batch> routed;
-  std::vector<ParsedRecord> declarations;
-  for (ParsedRecord& record : batch.records) {
-    if (record.kind == ParsedRecord::Kind::Observation) {
-      const std::size_t route = workers_->route_of(source_name_of(record));
-      routed[route].records.push_back(std::move(record));
-    } else {
-      declarations.push_back(std::move(record));
-    }
-  }
-
   // The caller's completion fires only after every part of the batch has been
-  // applied, whether the parts run inline or on workers.
-  const std::size_t part_count = routed.size() + (declarations.empty() ? 0U : 1U);
-  auto remaining = std::make_shared<std::atomic<std::size_t>>(part_count);
-  std::function<void()> caller_completion = std::move(batch.on_applied);
+  // applied, whether the parts run inline or on workers. The submission itself
+  // is a part, so the completion cannot fire while parts are still being added,
+  // and it does fire when a part could not be submitted.
+  auto remaining = std::make_shared<std::atomic<std::size_t>>(1U);
+  const std::function<void()> caller_completion = std::move(batch.on_applied);
   const auto arrive = [remaining, caller_completion]() {
     if (remaining->fetch_sub(1U) == 1U && caller_completion) {
       caller_completion();
     }
   };
 
-  if (part_count == 0U) {
-    if (caller_completion) {
-      caller_completion();
+  // Observations between two groups of declarations are routed together. The
+  // order between them and the declarations is the order of the records, as it
+  // is without workers.
+  std::map<std::size_t, Batch> routed;
+  const auto submit_routed = [&]() -> Status {
+    Status result = Status::success();
+    for (auto& entry : routed) {
+      remaining->fetch_add(1U);
+      entry.second.on_applied = arrive;
+      const Status submitted = workers_->submit(entry.first, std::move(entry.second));
+      if (!submitted.ok()) {
+        arrive();
+        result = submitted;
+        break;
+      }
     }
-    return Status::success();
-  }
+    routed.clear();
+    return result;
+  };
 
-  if (!declarations.empty()) {
-    Batch declaration_batch{};
-    declaration_batch.records = std::move(declarations);
-    declaration_batch.on_applied = arrive;
-    const Status applied = apply_batch(declaration_batch);
+  std::size_t index = 0;
+  while (index < batch.records.size()) {
+    if (batch.records[index].kind == ParsedRecord::Kind::Observation) {
+      const std::size_t route = workers_->route_of(source_name_of(batch.records[index]));
+      routed[route].records.push_back(std::move(batch.records[index]));
+      ++index;
+      continue;
+    }
+    const Status submitted = submit_routed();
+    if (!submitted.ok()) {
+      arrive();
+      return submitted;
+    }
+    Batch declarations{};
+    while (index < batch.records.size() &&
+           batch.records[index].kind != ParsedRecord::Kind::Observation) {
+      declarations.records.push_back(std::move(batch.records[index]));
+      ++index;
+    }
+    settle_submitted();
+    const Status applied = apply_batch(declarations);
     if (!applied.ok()) {
+      arrive();
       return applied;
     }
   }
-
-  for (auto& entry : routed) {
-    entry.second.on_applied = arrive;
-    const Status submitted = workers_->submit(entry.first, std::move(entry.second));
-    if (!submitted.ok()) {
-      return submitted;
-    }
-  }
-  return Status::success();
+  const Status submitted = submit_routed();
+  arrive();
+  return submitted;
 }
 
 Status Observatory::submit_observation(const ObservationDecl& declaration) {
@@ -280,6 +314,7 @@ Status Observatory::apply_record_locked(const ParsedRecord& record) {
     case ParsedRecord::Kind::Link: {
       const LinkFacts facts = make_link_facts(record.link);
       const bool existed = registry_.find_link(facts.id) != nullptr;
+      const GenerationId previous = registry_.current_generation(facts.id);
       const TimePoint instant = clock_->now();
       const Status status = registry_.register_link(facts, instant);
       if (!status.ok()) {
@@ -287,8 +322,6 @@ Status Observatory::apply_record_locked(const ParsedRecord& record) {
         return status;
       }
       stats_.declarations_applied += 1U;
-      const GenerationObservation observation =
-          registry_.observe_generation(facts.id, facts.generation, instant);
       if (!existed) {
         TransitionEvent event{};
         event.link = facts.id;
@@ -299,13 +332,13 @@ Status Observatory::apply_record_locked(const ParsedRecord& record) {
         transitions_.record(std::move(event));
         stats_.transitions_recorded += 1U;
       }
-      if (observation.changed && existed) {
+      if (existed && previous != facts.generation) {
         TransitionEvent event{};
         event.link = facts.id;
         event.kind = TransitionKind::GenerationChanged;
         event.at = instant;
         event.generation = facts.generation;
-        event.from = observation.previous.to_string();
+        event.from = previous.to_string();
         event.to = facts.generation.to_string();
         transitions_.record(std::move(event));
         stats_.transitions_recorded += 1U;
@@ -321,55 +354,55 @@ Status Observatory::apply_record_locked(const ParsedRecord& record) {
   return Status::success();
 }
 
+void Observatory::refuse_observation_locked(const Observation& observation, FenceReason reason) {
+  ++own_fence_counts_[reason];
+  stats_.records_fenced += 1U;
+  store_.note_refused(observation);
+  registry_.note_fenced(observation.link);
+}
+
 void Observatory::apply_observation_locked(const ObservationDecl& declaration) {
   const TimePoint instant = clock_->now();
   const Observation observation = make_observation(declaration);
   stats_.records_submitted += 1U;
 
+  // Only an accepted observation changes the topology or creates a placeholder
+  // link. Everything that can refuse it is asked first.
   const SourceRecord* source = registry_.find_source(observation.provenance.source);
-  if (source == nullptr || source->retired) {
-    AcceptContext context{};
-    context.source = source;
-    context.current_generation = registry_.current_generation(observation.link);
-    context.family_enabled = config_.families.is_enabled(observation.key.family);
-    const AcceptOutcome outcome = store_.accept(observation, context, instant);
-    if (!outcome.accepted) {
-      stats_.records_fenced += 1U;
+  const bool known_source = source != nullptr && !source->retired;
+  const bool enabled = config_.families.is_enabled(observation.key.family);
+  const bool implicit_link = registry_.find_link(observation.link) == nullptr;
+  if (known_source && enabled) {
+    if (implicit_link && (!config_.policy.allow_implicit_links ||
+                          registry_.link_count() >= config_.policy.limits.max_links)) {
+      refuse_observation_locked(observation, FenceReason::UnknownLink);
+      return;
     }
-    return;
-  }
-
-  if (!config_.families.is_enabled(observation.key.family)) {
-    AcceptContext context{};
-    context.source = source;
-    context.current_generation = registry_.current_generation(observation.link);
-    context.family_enabled = false;
-    const AcceptOutcome outcome = store_.accept(observation, context, instant);
-    if (!outcome.accepted) {
-      // The store already counted this fence; only the runtime total is added.
-      stats_.records_fenced += 1U;
-    }
-    return;
-  }
-
-  if (registry_.find_link(observation.link) == nullptr) {
-    const Status ensured = registry_.ensure_implicit_link(
-        observation.link, observation.link.to_string(), instant);
-    if (!ensured.ok()) {
-      ++own_fence_counts_[FenceReason::UnknownLink];
-      stats_.records_fenced += 1U;
+    if (registry_.generation_retired(observation.link, observation.provenance.generation)) {
+      refuse_observation_locked(observation, FenceReason::GenerationBehind);
       return;
     }
   }
 
-  const GenerationObservation generation = registry_.observe_generation(
-      observation.link, observation.provenance.generation, instant);
-  if (generation.behind) {
-    ++own_fence_counts_[FenceReason::GenerationBehind];
+  AcceptContext context{};
+  context.source = source;
+  context.current_generation = observation.provenance.generation;
+  context.family_enabled = enabled;
+  const AcceptOutcome outcome = store_.accept(observation, context, instant);
+  if (!outcome.accepted) {
+    // The store already counted this fence; only the runtime total is added.
     stats_.records_fenced += 1U;
     registry_.note_fenced(observation.link);
     return;
   }
+
+  if (implicit_link) {
+    const Status created =
+        registry_.ensure_implicit_link(observation.link, declaration.link, instant);
+    (void)created;
+  }
+  const GenerationObservation generation = registry_.observe_generation(
+      observation.link, observation.provenance.generation, instant);
   if (generation.changed) {
     TransitionEvent event{};
     event.link = observation.link;
@@ -381,17 +414,6 @@ void Observatory::apply_observation_locked(const ObservationDecl& declaration) {
     event.to = observation.provenance.generation.to_string();
     transitions_.record(std::move(event));
     stats_.transitions_recorded += 1U;
-  }
-
-  AcceptContext context{};
-  context.source = source;
-  context.current_generation = registry_.current_generation(observation.link);
-  context.family_enabled = true;
-  const AcceptOutcome outcome = store_.accept(observation, context, instant);
-  if (!outcome.accepted) {
-    stats_.records_fenced += 1U;
-    registry_.note_fenced(observation.link);
-    return;
   }
 
   stats_.records_accepted += 1U;
@@ -480,8 +502,12 @@ void Observatory::refresh_classification_locked(LinkId link, TimePoint instant) 
                                            TransitionKind kind,
                                            const Classification& classification) {
     const FamilyReport* report = classification.find(family, Direction::Unknown);
-    const std::string text = (report != nullptr && report->has_value) ? report->value_text
-                                                                     : std::string{"none"};
+    if (report == nullptr || !report->has_value) {
+      // The value is not known at the moment. That is no change of the link: it
+      // is compared with the next value that is known.
+      return;
+    }
+    const std::string& text = report->value_text;
     const auto found = tracker.find(link);
     if (found == tracker.end()) {
       tracker.emplace(link, text);
@@ -530,7 +556,8 @@ std::vector<Classification> Observatory::classify_all() const {
   std::lock_guard<TrackedLock> guard(state_lock_);
   std::vector<Classification> out;
   const TimePoint instant = clock_->now();
-  for (const LinkId link : store_.links_with_evidence()) {
+  for (const LinkEntry& entry : registry_.links()) {
+    const LinkId link = entry.facts.id;
     ClassificationInput input{};
     input.link = link;
     input.entry = registry_.find_link(link);
@@ -547,7 +574,7 @@ std::vector<Classification> Observatory::classify_all() const {
 
 std::optional<Classification> Observatory::classify(LinkId link) const {
   std::lock_guard<TrackedLock> guard(state_lock_);
-  if (registry_.find_link(link) == nullptr && store_.slot_count() == 0U) {
+  if (registry_.find_link(link) == nullptr) {
     return std::nullopt;
   }
   const TimePoint instant = clock_->now();
@@ -635,9 +662,10 @@ SnapshotContents Observatory::collect_snapshot() const {
   contents.sources = registry_.sources();
   contents.slots = store_.persisted_slots();
   contents.streams = store_.persisted_streams();
-  contents.transitions = transitions_.recent(config_.policy.limits.max_total_transitions);
+  contents.transitions = transitions_.retained();
   contents.total_accepted = store_.total_accepted();
-  contents.total_fenced = store_.total_fenced();
+  // Refusals that never reached the store belong to the total as well.
+  contents.total_fenced = stats_.records_fenced;
   contents.duplicates = store_.duplicate_count();
   contents.revision_gaps = store_.revision_gap_count();
   contents.counter_resets = store_.counter_reset_count();
@@ -647,67 +675,111 @@ SnapshotContents Observatory::collect_snapshot() const {
 }
 
 SnapshotWriteResult Observatory::persist() {
-  std::lock_guard<TrackedLock> guard(state_lock_);
   if (config_.snapshot_path.empty()) {
     SnapshotWriteResult result{};
     result.status = Status::of(StatusCode::InvalidArgument, "no snapshot path is configured");
     return result;
   }
-  const SnapshotContents contents = collect_snapshot();
+  std::lock_guard<TrackedLock> writer(persist_lock_);
+  SnapshotContents contents{};
+  bool damaged = false;
+  {
+    std::lock_guard<TrackedLock> guard(state_lock_);
+    contents = collect_snapshot();
+    damaged = snapshot_damaged_;
+  }
   const SnapshotWriteResult result =
-      write_snapshot(config_.snapshot_path, contents, config_.policy);
+      damaged ? replace_damaged_snapshot(config_.snapshot_path, contents, config_.policy)
+              : write_snapshot(config_.snapshot_path, contents, config_.policy);
   if (result.status.ok()) {
+    std::lock_guard<TrackedLock> guard(state_lock_);
+    snapshot_damaged_ = false;
     stats_.snapshot_writes += 1U;
   }
   return result;
 }
 
 Status Observatory::restore_from(const SnapshotContents& contents) {
-  registry_ = LinkRegistry{config_.policy};
-  store_ = EvidenceStore{config_.policy};
-  transitions_.clear();
-  observed_states_.clear();
-  last_oper_text_.clear();
-  last_admin_text_.clear();
+  // Built aside and taken over as a whole: a snapshot is applied completely or
+  // not at all.
+  LinkRegistry registry{config_.policy};
+  EvidenceStore store{config_.policy};
 
   for (const SourceRecord& source : contents.sources) {
     SourceRecord copy = source;
     const bool retired = source.retired;
     copy.retired = false;
-    const Status status = registry_.register_source(copy);
+    const Status status = registry.register_source(copy);
     if (!status.ok()) {
       return Status::of(StatusCode::CorruptData, "snapshot source record could not be restored");
     }
     if (retired) {
-      const Status retired_status = registry_.retire_source(copy.id);
+      const Status retired_status = registry.retire_source(copy.id);
       if (!retired_status.ok()) {
         return retired_status;
       }
     }
   }
   for (const PersistedLink& link : contents.links) {
-    const Status status = registry_.restore(link);
+    const Status status = registry.restore(link);
     if (!status.ok()) {
       return status;
     }
   }
   for (const PersistedSlot& slot : contents.slots) {
-    const Status status = store_.restore(slot);
+    const Status status = store.restore(slot);
     if (!status.ok()) {
       return status;
     }
   }
   for (const auto& stream : contents.streams) {
-    const Status status = store_.restore_stream(stream);
+    const Status status = store.restore_stream(stream);
     if (!status.ok()) {
       return status;
     }
   }
+  store.restore_totals(contents.total_accepted, contents.total_fenced, contents.duplicates,
+                       contents.revision_gaps, contents.counter_resets, contents.counter_wraps);
+
+  registry_ = std::move(registry);
+  store_ = std::move(store);
+  transitions_.restore(contents.transitions, contents.transitions_dropped);
+  observed_states_.clear();
+  last_oper_text_.clear();
+  last_admin_text_.clear();
+  // The last known administrative and operational values go on as well, so that
+  // a change across the restart is recorded like any other. They are what the
+  // log recorded last, or better what the evidence said when it was accepted.
   for (const TransitionEvent& event : contents.transitions) {
-    transitions_.record(event);
+    if (event.to == "none") {
+      continue;
+    }
+    if (event.kind == TransitionKind::OperStateChanged) {
+      last_oper_text_[event.link] = event.to;
+    } else if (event.kind == TransitionKind::AdminStateChanged) {
+      last_admin_text_[event.link] = event.to;
+    }
   }
-  store_.restore_totals(contents.total_accepted, contents.total_fenced, contents.duplicates,
-                        contents.revision_gaps, contents.counter_resets, contents.counter_wraps);
+  for (const PersistedSlot& slot : contents.slots) {
+    const MetricFamily family = slot.slot.key.family;
+    if ((family != MetricFamily::OperState && family != MetricFamily::AdminState) ||
+        slot.history.empty()) {
+      continue;
+    }
+    ClassificationInput input{};
+    input.link = slot.slot.link;
+    input.entry = registry_.find_link(slot.slot.link);
+    input.current_generation = slot.history.back().observation.provenance.generation;
+    input.policy = &config_.policy;
+    input.store = &store_;
+    input.now = slot.history.back().accepted_at;
+    const Classification last = linkobs::classify(input);
+    const FamilyReport* report = last.find(family, Direction::Unknown);
+    if (report != nullptr && report->has_value) {
+      auto& tracker = family == MetricFamily::OperState ? last_oper_text_ : last_admin_text_;
+      tracker[slot.slot.link] = report->value_text;
+    }
+  }
 
   // Session statistics that describe the evidence are restored too, so a report
   // printed by a later process is consistent with the evidence it shows. Counters
@@ -715,7 +787,7 @@ Status Observatory::restore_from(const SnapshotContents& contents) {
   // zero, because they are not claims about the observed system.
   stats_.records_accepted = contents.total_accepted;
   stats_.records_fenced = contents.total_fenced;
-  stats_.transitions_recorded = static_cast<std::uint64_t>(contents.transitions.size());
+  stats_.transitions_recorded = contents.transitions.size();
 
   // Counter baselines are restored, not dropped. A rate is a property of the two
   // samples, not of the observing process: the window, the scope, the generation,
@@ -752,6 +824,8 @@ Status Observatory::reload() {
   }
   restored_ = true;
   loaded_from_backup_ = loaded.recovered_from_backup;
+  snapshot_damaged_ =
+      loaded.recovered_from_backup && loaded.primary_code == StatusCode::CorruptData;
   load_detail_ = loaded.recovered_from_backup ? loaded.detail : std::string{"snapshot loaded"};
   stats_.snapshot_reads += 1U;
   if (loaded.recovered_from_backup) {

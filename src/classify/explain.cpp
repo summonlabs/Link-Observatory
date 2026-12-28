@@ -16,6 +16,10 @@ void append_line(std::string& out, std::string_view key, std::uint64_t value) {
   append_line(out, key, std::string_view{to_dec(value)});
 }
 
+void append_line(std::string& out, std::string_view key, std::int64_t value) {
+  append_line(out, key, std::string_view{to_dec(value)});
+}
+
 [[nodiscard]] std::string support_text(SupportState support) {
   return std::string{to_string(support)};
 }
@@ -38,7 +42,7 @@ std::string explain(const Classification& classification, const ExplainOptions& 
   append_line(out, "decided-at", classification.decided_at.nanos());
   append_line(out, "generation", classification.generation.to_string());
   append_line(out, "generation-changes", classification.generation_changes);
-  append_line(out, "retired", classification.retired);
+  append_line(out, "retired", std::uint64_t{classification.retired ? 1U : 0U});
   append_line(out, "freshness", to_string(classification.freshness));
   append_line(out, "completeness", to_string(classification.completeness));
   append_line(out, "confidence", to_string(classification.confidence));
@@ -134,7 +138,7 @@ std::string summarize(const Classification& classification) {
   fields.add("confidence", to_string(classification.confidence));
   fields.add("generation", classification.generation.to_string());
   fields.add("decided-at", classification.decided_at.nanos());
-  fields.add("families", static_cast<std::uint64_t>(classification.families.size()));
+  fields.add("families", std::uint64_t{classification.families.size()});
   return fields.str();
 }
 

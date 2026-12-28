@@ -11,8 +11,8 @@ constexpr std::size_t kMaxStringField = 256U;
 /// snapshot from driving an allocation before the store applies its own
 /// policy bounds during restore.
 constexpr std::size_t kMaxRetiredScopesBound = 64U;
-constexpr std::size_t kMaxEvidencePerSlotBound = 1024U;
-constexpr std::size_t kMaxSourcesBound = 4096U;
+constexpr std::size_t kMaxEvidencePerSlotBound = 1U << 24U;
+constexpr std::size_t kMaxSourcesBound = 1U << 24U;
 
 }  // namespace
 
@@ -47,7 +47,7 @@ void ByteWriter::raw(const void* data, std::size_t size) {
 }
 
 void ByteWriter::bytes(std::string_view value) {
-  u64(static_cast<std::uint64_t>(value.size()));
+  u64(value.size());
   raw(value.data(), value.size());
 }
 
@@ -148,7 +148,7 @@ bool ByteReader::bytes(std::string& out, std::size_t max_size) {
     return false;
   }
   if (length > static_cast<std::uint64_t>(max_size) ||
-      length > static_cast<std::uint64_t>(remaining())) {
+      length > remaining()) {
     fail("string field exceeds its bound");
     return false;
   }
@@ -166,6 +166,10 @@ bool ByteReader::count(std::size_t& out, std::size_t max_value) {
   }
   if (value > static_cast<std::uint64_t>(max_value)) {
     fail("collection exceeds its bound");
+    return false;
+  }
+  if (value > remaining()) {
+    fail("collection exceeds the remaining payload");
     return false;
   }
   out = static_cast<std::size_t>(value);

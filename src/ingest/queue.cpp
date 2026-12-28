@@ -100,6 +100,11 @@ void BoundedQueue::close() {
   not_full_.notify_all();
 }
 
+void BoundedQueue::reopen() {
+  std::lock_guard<TrackedLock> guard(lock_);
+  closed_ = false;
+}
+
 bool BoundedQueue::closed() const {
   std::lock_guard<TrackedLock> guard(lock_);
   return closed_;

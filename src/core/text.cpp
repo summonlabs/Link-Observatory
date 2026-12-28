@@ -51,7 +51,7 @@ std::string to_hex_u64(std::uint64_t value) {
   char buffer[16]{};
   std::size_t index = 0;
   while (value != 0U) {
-    buffer[index] = kHexDigits[static_cast<std::size_t>(value & 0x0FU)];
+    buffer[index] = kHexDigits[value & 0x0FU];
     value >>= 4U;
     ++index;
   }

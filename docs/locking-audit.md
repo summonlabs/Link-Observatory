@@ -38,7 +38,7 @@ completion latch can be signalled from any context, so it ranks highest.
 `include/linkobs/runtime/observatory.hpp`. It is held for the whole duration of
 each operation and released before any callback runs.
 
-There are 28 acquisition sites in `src/runtime/observatory.cpp`. They fall into
+There are 31 acquisition sites in `src/runtime/observatory.cpp`. They fall into
 four groups:
 
 | Group | Methods |
@@ -50,9 +50,9 @@ four groups:
 
 Three facts about this lock matter for the audit:
 
-1. **It is never held together with another tracked lock.** The state lock is the
-   only lock taken in the state path, because `LinkRegistry`, `EvidenceStore`
-   and `TransitionLog` contain no mutex at all.
+1. **No tracked lock is taken while it is held.** The state lock is the only lock
+   taken in the state path, because `LinkRegistry`, `EvidenceStore` and
+   `TransitionLog` contain no mutex at all.
 2. **It is released before any caller callback.** `apply_batch` applies records
    inside a `std::lock_guard` scope and calls `batch.on_applied()` after that
    scope has ended.
@@ -62,7 +62,7 @@ Three facts about this lock matter for the audit:
 ### 2.2 `IngestQueue` - `BoundedQueue::lock_`
 
 `TrackedLock lock_{LockClass::IngestQueue}` in
-`include/linkobs/ingest/queue.hpp`, with 17 acquisition sites in
+`include/linkobs/ingest/queue.hpp`, with 18 acquisition sites in
 `src/ingest/queue.cpp` covering `push`, `try_push`, `pop`, `try_pop`,
 `close`, `closed`, `size`, `high_water`, `discard_pending` and the five
 counter accessors.
@@ -102,9 +102,14 @@ an order inversion.
 `TrackedLock lifecycle_lock_{LockClass::RuntimeLifecycle}` guarding
 `start`, `running`, `submit`, `try_submit`, `stop` and `cancel`.
 
-This is the only place where two tracked locks are nested, and the nesting is
-always `RuntimeLifecycle` (1) then `IngestQueue` (3): closing a queue and
-discarding its pending items. It is a single, acyclic edge in the hold graph.
+In the pool the nesting is always `RuntimeLifecycle` (1) then `IngestQueue` (3):
+closing a queue and discarding its pending items.
+
+`TrackedLock persist_lock_{LockClass::RuntimeLifecycle}` in the observatory orders
+the writers of the snapshot file. `persist` takes it, then takes the state lock to
+collect the contents, and releases the state lock before the file is written. A
+slow disk or a reader that holds the file therefore stops neither ingest nor
+queries.
 
 ### 2.6 Locks that do not exist
 
@@ -125,14 +130,14 @@ opposite order.
 The hold graph is defined by the edges that can actually occur:
 
     RuntimeLifecycle (1)  ->  IngestQueue (3)          [stop, cancel: close and discard]
+    RuntimeLifecycle (1)  ->  ObservatoryState (2)     [persist: collect the contents]
     ObservatoryState (2)  ->  (nothing)
     IngestQueue (3)       ->  (nothing)
     Transport (4)         ->  (nothing)
     Diagnostics (5)       ->  (nothing)
 
-There is exactly one edge, and it points from rank 1 to rank 3. No edge points
-back towards a lower rank, so no cycle can be formed, regardless of how many
-threads run.
+There are exactly two edges, and both start at rank 1. No edge points back towards
+a lower rank, so no cycle can be formed, regardless of how many threads run.
 
 Two further observations close the usual escape routes:
 
@@ -153,9 +158,13 @@ and the benchmark and the command line tool need the same signal. The mechanism
 is a one-shot latch, `BatchCompletion`, plus a countdown in
 `Observatory::submit_batch`.
 
-* The batch is split into one declaration part (applied synchronously by the
-  caller) and up to one part per routed source (submitted to workers).
-* A shared `std::atomic<std::size_t>` is initialised to the number of parts.
+* Declarations are applied synchronously by the caller, observations are routed
+  in up to one part per worker between two groups of declarations.
+* Before it applies declarations the caller waits until the workers have handled
+  everything submitted earlier (`WorkerPool::settle`): one marker batch per
+  worker and a latch of its own. Worker threads never wait there.
+* A shared `std::atomic<std::size_t>` counts the parts. The submission itself is
+  one of them, so the completion also fires when a part could not be submitted.
 * Each part gets `on_applied = arrive`, where `arrive` decrements the counter
   and, only when it reaches zero, invokes the caller's real completion.
 * The worker invokes `on_applied` after its `apply_batch` has released the
@@ -183,6 +192,7 @@ every worker return, which makes every outstanding count reach zero.
 | `BoundedQueue::push` | space or closure | nothing (queue lock released by `wait`) | `close` notifies all |
 | `BoundedQueue::pop` | item or closure | nothing | `close` notifies all, so the loop exits when drained |
 | `BatchCompletion::wait` | the countdown reaching zero | nothing | all parts always arrive, including on the error paths that signal directly |
+| `WorkerPool::settle` | one marker per worker | nothing | markers queue behind finite work; a closed queue refuses the marker, which counts as arrived |
 | `WorkerPool::stop` | worker threads (join) | `RuntimeLifecycle` | queues closed first, so every worker's `pop` returns false and the handler returns |
 | `WorkerPool::cancel` | worker threads (join) | `RuntimeLifecycle` | queues closed and drained first |
 | `TransportServer::serve` | `accept()` | nothing | `request_stop` sets a flag and connects to the listener to unblock `accept` |

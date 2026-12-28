@@ -65,7 +65,7 @@ class SplitMix64 {
   for (std::uint64_t index = 0; index < records; ++index) {
     const std::uint64_t link = index % links;
     const std::uint64_t source = index % sources;
-    const std::size_t slot = static_cast<std::size_t>(link * sources + source);
+    const std::size_t slot = link * sources + source;
     octets[slot] += 1000000U + random.bounded(1000000U);
     revision[static_cast<std::size_t>(source)] += 1U;
     observed += 1000000;
@@ -106,7 +106,8 @@ int run_verify(const Context& context) {
   if (exit_code != static_cast<int>(ExitCode::Ok)) {
     return exit_code;
   }
-  const Policy policy = make_default_policy();
+  // Checked under the bounds it was written with.
+  const Policy policy = make_config(context, db, true, false).policy;
   const SnapshotLoadResult loaded = read_snapshot(db, policy);
   if (!loaded.ok) {
     std::cout << "verify=FAIL status=" << to_string(loaded.status.code())
@@ -245,8 +246,8 @@ int run_bench(const Context& context) {
   const auto parse_end = std::chrono::steady_clock::now();
 
   RuntimeConfig config{};
-  config.workers = static_cast<std::size_t>(context.options.get_u64("workers", 1U));
-  config.queue_depth = static_cast<std::size_t>(context.options.get_u64("queue-depth", 4096U));
+  config.workers = context.options.get_u64("workers", 1U);
+  config.queue_depth = context.options.get_u64("queue-depth", 4096U);
   config.policy = policy;
   config.incarnation_name = "bench";
   auto clock = std::make_unique<ManualClock>(TimePoint::from_nanos(1700000000000000000LL));

@@ -183,6 +183,7 @@ ctest --test-dir build/release --output-on-failure
 | Suite | Contents |
 | --- | --- |
 | `linkobs.unit` | 120 tests: unit, integration, property, seeded randomized, adversarial, hardening, concurrency and restart. |
+| `test_contract_*` | One case for each promise that was once broken, a suite for each subject. |
 | `linkobs.process` | 7 independent-process tests: real child processes, real files, real loopback sockets. |
 | `linkobs.bench` | Completed-work benchmark. |
 | `linkobs.example.*` | The shipped examples run as tests. |

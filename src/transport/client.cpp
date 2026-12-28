@@ -71,7 +71,7 @@ void TransportClient::close() {
 
 Status TransportClient::receive_frame(Frame& response) {
   while (true) {
-    const FrameDecodeResult decoded = decode_frame(buffer_, options_.max_payload_bytes);
+    const FrameDecodeResult decoded = decode_frame(buffer_, options_.max_response_bytes);
     if (!decoded.ok()) {
       return decoded.status;
     }
@@ -80,7 +80,7 @@ Status TransportClient::receive_frame(Frame& response) {
       response = decoded.frame;
       return Status::success();
     }
-    if (buffer_.size() > options_.max_response_bytes) {
+    if (buffer_.size() > options_.max_response_bytes + kFrameHeaderSize) {
       return Status::of(StatusCode::CapacityExceeded, "response exceeds the configured bound");
     }
     bool closed = false;
@@ -104,11 +104,16 @@ Status TransportClient::exchange(const Frame& request, Frame& response) {
   if (!status.ok()) {
     return status;
   }
-  const Status sent = net::send_all(static_cast<net::SocketHandle>(socket_), encoded);
-  if (!sent.ok()) {
-    return sent;
+  Status exchanged = net::send_all(static_cast<net::SocketHandle>(socket_), encoded);
+  if (exchanged.ok()) {
+    exchanged = receive_frame(response);
   }
-  return receive_frame(response);
+  if (!exchanged.ok()) {
+    // The position in the stream is unknown now. A later request must not take
+    // the answer to this one for its own.
+    close();
+  }
+  return exchanged;
 }
 
 Status TransportClient::ping(std::string& response) {

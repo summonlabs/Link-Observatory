@@ -1,5 +1,6 @@
 #include "linkobs/core/lock_tracker.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <utility>
 
@@ -35,8 +36,21 @@ void record(std::string report) {
 
 #if LINKOBS_LOCK_TRACKING
 
-thread_local std::string g_thread_name{"unnamed"};
-thread_local std::vector<LockClass> g_held{};
+/// What a thread holds. Plain storage without a destructor: some toolchains run
+/// the destructors of thread local objects after their storage is gone.
+struct ThreadLocks {
+  static constexpr std::size_t kMaxHeld = 32U;
+  static constexpr std::size_t kMaxName = 64U;
+
+  char name[kMaxName];
+  LockClass held[kMaxHeld];
+  std::size_t depth;
+
+  [[nodiscard]] std::string label() const {
+    return name[0] == '\0' ? std::string{"unnamed"} : std::string{name};
+  }
+};
+thread_local ThreadLocks g_thread{};
 
 [[nodiscard]] std::string describe(LockClass value) { return std::string{to_string(value)}; }
 
@@ -44,33 +58,40 @@ void note_acquire(LockClass lock_class) {
   if (lock_class == LockClass::None) {
     return;
   }
-  if (!g_held.empty()) {
-    const LockClass top = g_held.back();
+  if (g_thread.depth > 0U && g_thread.depth <= ThreadLocks::kMaxHeld) {
+    const LockClass top = g_thread.held[g_thread.depth - 1U];
     if (top == lock_class) {
       record(std::string{"reentrant acquisition of lock class '"} + describe(lock_class) +
-             "' on thread '" + g_thread_name + "'");
+             "' on thread '" + g_thread.label() + "'");
     } else if (static_cast<int>(lock_class) < static_cast<int>(top)) {
       record(std::string{"out-of-order acquisition: lock class '"} + describe(lock_class) +
-             "' acquired while holding '" + describe(top) + "' on thread '" + g_thread_name + "'");
+             "' acquired while holding '" + describe(top) + "' on thread '" + g_thread.label() + "'");
     }
   }
-  g_held.push_back(lock_class);
+  if (g_thread.depth < ThreadLocks::kMaxHeld) {
+    g_thread.held[g_thread.depth] = lock_class;
+  }
+  ++g_thread.depth;
 }
 
 void note_release(LockClass lock_class) {
   if (lock_class == LockClass::None) {
     return;
   }
-  if (g_held.empty()) {
+  if (g_thread.depth == 0U) {
     record(std::string{"release of lock class '"} + describe(lock_class) +
-           "' with no acquisition on thread '" + g_thread_name + "'");
+           "' with no acquisition on thread '" + g_thread.label() + "'");
     return;
   }
-  if (g_held.back() != lock_class) {
-    record(std::string{"unbalanced release of lock class '"} + describe(lock_class) +
-           "' while holding '" + describe(g_held.back()) + "' on thread '" + g_thread_name + "'");
+  --g_thread.depth;
+  if (g_thread.depth >= ThreadLocks::kMaxHeld) {
+    return;
   }
-  g_held.pop_back();
+  if (g_thread.held[g_thread.depth] != lock_class) {
+    record(std::string{"unbalanced release of lock class '"} + describe(lock_class) +
+           "' while holding '" + describe(g_thread.held[g_thread.depth]) + "' on thread '" +
+           g_thread.label() + "'");
+  }
 }
 
 #else
@@ -102,7 +123,9 @@ std::string_view to_string(LockClass lock_class) noexcept {
 
 void set_current_thread_name(std::string_view name) {
 #if LINKOBS_LOCK_TRACKING
-  g_thread_name.assign(name);
+  const std::size_t length = std::min(name.size(), ThreadLocks::kMaxName - 1U);
+  std::copy_n(name.data(), length, g_thread.name);
+  g_thread.name[length] = '\0';
 #else
   (void)name;
 #endif
@@ -124,7 +147,7 @@ void reset_lock_tracking() noexcept {
     report_sink().clear();
   }
 #if LINKOBS_LOCK_TRACKING
-  g_held.clear();
+  g_thread.depth = 0U;
 #endif
 }
 

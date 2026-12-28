@@ -37,7 +37,7 @@ Checked<TimePoint> advance(TimePoint origin, Duration delta) noexcept {
 TimePoint SystemClock::now() const {
   const auto since_epoch = std::chrono::system_clock::now().time_since_epoch();
   const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(since_epoch);
-  return TimePoint::from_nanos(static_cast<Nanos>(nanos.count()));
+  return TimePoint::from_nanos(nanos.count());
 }
 
 }  // namespace linkobs

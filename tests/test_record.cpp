@@ -29,7 +29,7 @@ LO_TEST(record, valid_records_parse) {
       "capacity-in-bps=400000000000 capacity-out-bps=400000000000 local-port=p1 remote-port=p2",
       policy);
   LO_REQUIRE(link.ok());
-  LO_CHECK_EQ(link.value().link.capacity_in_bps, static_cast<std::uint64_t>(400000000000ULL));
+  LO_CHECK_EQ(link.value().link.capacity_in_bps, 400000000000ULL);
   LO_CHECK(link.value().link.capacity_known);
   LO_CHECK_EQ(link.value().link.local_port, std::string("p1"));
 

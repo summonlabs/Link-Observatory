@@ -61,6 +61,8 @@ class BoundedQueue {
 
   void close();
   [[nodiscard]] bool closed() const;
+  /// Accepts items again after close(). Only for a queue without waiters.
+  void reopen();
 
   /// Removes and counts everything still pending. Used by cancellation, so that
   /// abandoned work is reported rather than silently forgotten.

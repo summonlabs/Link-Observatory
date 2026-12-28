@@ -1,6 +1,7 @@
 #include "linkobs/classify/classifier.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 
 #include "linkobs/core/text.hpp"
@@ -117,7 +118,9 @@ struct Derived {
   if (has_generation && !(sample.generation == current_generation)) {
     return false;
   }
-  return classify_sample_freshness(sample, now, freshness) != Freshness::Expired;
+  // Both samples of a rate have to be fresh: a stale pair supports no statement
+  // about the present.
+  return classify_sample_freshness(sample, now, freshness) == Freshness::Fresh;
 }
 
 [[nodiscard]] Derived derive_for(const EvidenceStore& store,
@@ -378,22 +381,24 @@ Classification classify(const ClassificationInput& input) {
             if (lhs_source == rhs_source) {
               continue;
             }
-            compared = true;
             if (is_counter_family(key.family)) {
-              const auto left = derived_by_key.find(key);
+              const Derived left = derived_for_key(key, lhs_source);
               const Derived right = derived_for_key(key, rhs_source);
-              if (left == derived_by_key.end() || !left->second.has_utilization ||
-                  !right.has_utilization) {
-                continue;
+              if (!left.has_utilization || !right.has_utilization) {
+                continue;  // nothing to compare, so nothing is corroborated either
               }
-              if (relative_difference_ppb(left->second.utilization_ppb, right.utilization_ppb) >
+              compared = true;
+              if (relative_difference_ppb(left.utilization_ppb, right.utilization_ppb) >
                   policy.thresholds.conflict_tolerance_ppb) {
                 conflicting = true;
               }
-            } else if (readings_disagree(top[lhs]->evidence.observation.payload,
-                                         top[rhs]->evidence.observation.payload,
-                                         policy.thresholds.conflict_tolerance_ppb)) {
-              conflicting = true;
+            } else {
+              compared = true;
+              if (readings_disagree(top[lhs]->evidence.observation.payload,
+                                    top[rhs]->evidence.observation.payload,
+                                    policy.thresholds.conflict_tolerance_ppb)) {
+                conflicting = true;
+              }
             }
           }
         }
@@ -540,22 +545,14 @@ Classification classify(const ClassificationInput& input) {
   bool discard_ratio_present = false;
   std::uint64_t discard_ratio = 0;
   {
-    std::uint64_t octet_delta = 0;
-    Duration octet_window{};
-    bool octet_ok = false;
-    for (const auto& report : out.families) {
-      if (report.key.family != MetricFamily::Octets || report.key.direction != Direction::In ||
-          !report.has_value) {
-        continue;
-      }
-      const auto found = derived_by_key.find(report.key);
-      if (found != derived_by_key.end() && found->second.has_delta) {
-        octet_delta = found->second.delta;
-        octet_window = found->second.window;
-        octet_ok = true;
-        break;
-      }
-    }
+    // Errors and discards are measured against the octets of their own direction.
+    const auto octets_for = [&](Direction direction) -> const Derived* {
+      const MetricKey key{MetricFamily::Octets,
+                          direction == Direction::Out ? Direction::Out : Direction::In,
+                          ErrorClass::None};
+      const auto found = derived_by_key.find(key);
+      return found != derived_by_key.end() && found->second.has_delta ? &found->second : nullptr;
+    };
     for (auto& report : out.families) {
       const bool is_error = report.key.family == MetricFamily::Errors;
       const bool is_discard = report.key.family == MetricFamily::Discards;
@@ -566,20 +563,25 @@ Classification classify(const ClassificationInput& input) {
       if (found == derived_by_key.end() || !found->second.has_delta) {
         continue;
       }
-      std::uint64_t ratio = 0;
-      const bool ok = octet_ok && octet_window == found->second.window &&
-                      ratio_ppb(found->second.delta, octet_delta, ratio);
-      if (!ok) {
+      const Derived* octets = octets_for(report.key.direction);
+      if (octets == nullptr || octets->delta == 0U ||
+          !(octets->window == found->second.window)) {
         continue;
+      }
+      std::uint64_t ratio = 0;
+      if (!ratio_ppb(found->second.delta, octets->delta, ratio)) {
+        // Too large to be represented, and so above every threshold.
+        ratio = std::numeric_limits<std::uint64_t>::max();
       }
       report.has_ratio = true;
       report.ratio_ppb = ratio;
+      // The worst class and direction decides, whatever the order of the keys.
       if (is_error) {
         error_ratio_present = true;
-        error_ratio = ratio;
+        error_ratio = std::max(error_ratio, ratio);
       } else {
         discard_ratio_present = true;
-        discard_ratio = ratio;
+        discard_ratio = std::max(discard_ratio, ratio);
       }
     }
   }
@@ -596,10 +598,10 @@ Classification classify(const ClassificationInput& input) {
       continue;
     }
     if (const auto* reading = std::get_if<QualityReading>(payload)) {
-      quality_present = true;
-      if (worst_quality == 0U || reading->value_ppb < worst_quality) {
+      if (!quality_present || reading->value_ppb < worst_quality) {
         worst_quality = reading->value_ppb;
       }
+      quality_present = true;
       if (reading->degraded_declared) {
         quality_degraded = true;
       }

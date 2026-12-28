@@ -17,6 +17,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <sys/stat.h>
+
+#include <cerrno>
 #endif
 
 namespace linkobs {
@@ -25,10 +29,27 @@ namespace {
 constexpr std::string_view kMagic = "LKOBSNAP";
 constexpr std::uint32_t kMinimumReaderVersion = 1U;
 
+/// False only when there is certainly nothing at the path. A file that cannot be
+/// opened at the moment is still there, and it is not an empty start.
+[[nodiscard]] bool file_exists(const std::string& path) {
+#if defined(_WIN32)
+  if (::GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return true;
+  }
+  const DWORD error = ::GetLastError();
+  return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+#else
+  struct stat info {};
+  return ::stat(path.c_str(), &info) == 0 || (errno != ENOENT && errno != ENOTDIR);
+#endif
+}
+
 [[nodiscard]] Status read_file(const std::string& path, std::size_t max_bytes, std::string& out) {
   std::ifstream stream(path, std::ios::binary);
   if (!stream.good()) {
-    return Status::of(StatusCode::NotFound, "snapshot file could not be opened");
+    return file_exists(path)
+               ? Status::of(StatusCode::IoError, "snapshot file exists but could not be opened")
+               : Status::of(StatusCode::NotFound, "snapshot file could not be opened");
   }
   stream.seekg(0, std::ios::end);
   const std::streamoff length = stream.tellg();
@@ -108,10 +129,6 @@ constexpr std::uint32_t kMinimumReaderVersion = 1U;
   return Status::success();
 }
 
-[[nodiscard]] bool file_exists(const std::string& path) {
-  std::ifstream stream(path, std::ios::binary);
-  return stream.good();
-}
 
 struct Header {
   std::uint32_t format_version{0};
@@ -138,9 +155,12 @@ std::string snapshot_backup_path(const std::string& path) { return path + ".prev
 
 std::string snapshot_temporary_path(const std::string& path) { return path + ".tmp"; }
 
-SnapshotWriteResult write_snapshot(const std::string& path,
-                                   const SnapshotContents& contents,
-                                   const Policy& policy) {
+namespace {
+
+[[nodiscard]] SnapshotWriteResult write_container(const std::string& path,
+                                                  const SnapshotContents& contents,
+                                                  const Policy& policy,
+                                                  bool rotate) {
   SnapshotWriteResult result{};
 
   ByteWriter payload;
@@ -187,7 +207,7 @@ SnapshotWriteResult write_snapshot(const std::string& path,
   Header header{};
   header.format_version = kSnapshotFormatVersion;
   header.minimum_reader = kMinimumReaderVersion;
-  header.payload_size = static_cast<std::uint64_t>(payload.size());
+  header.payload_size = payload.size();
   header.payload_digest = sha256(payload.data());
 
   std::string container = encode_header(header);
@@ -201,7 +221,7 @@ SnapshotWriteResult write_snapshot(const std::string& path,
   }
 
   const std::string backup = snapshot_backup_path(path);
-  if (file_exists(path)) {
+  if (rotate && file_exists(path)) {
     // Best effort: a missing or unremovable backup must not fail the write, and
     // the rename below replaces it atomically anyway.
     const bool removed = remove_file(backup);
@@ -224,6 +244,20 @@ SnapshotWriteResult write_snapshot(const std::string& path,
   result.bytes_written = container.size();
   result.payload_digest = to_hex(header.payload_digest);
   return result;
+}
+
+}  // namespace
+
+SnapshotWriteResult write_snapshot(const std::string& path,
+                                   const SnapshotContents& contents,
+                                   const Policy& policy) {
+  return write_container(path, contents, policy, true);
+}
+
+SnapshotWriteResult replace_damaged_snapshot(const std::string& path,
+                                             const SnapshotContents& contents,
+                                             const Policy& policy) {
+  return write_container(path, contents, policy, false);
 }
 
 namespace {
@@ -299,7 +333,7 @@ namespace {
     result.detail = result.status.to_string();
     return result;
   }
-  if (header.payload_size != static_cast<std::uint64_t>(raw.size() - 88U)) {
+  if (header.payload_size != raw.size() - 88U) {
     result.status = Status::of(StatusCode::CorruptData, "snapshot payload length mismatch");
     result.detail = result.status.to_string();
     return result;
@@ -441,7 +475,9 @@ namespace {
 
 SnapshotLoadResult read_snapshot(const std::string& path, const Policy& policy) {
   SnapshotLoadResult primary = load_once(path, policy);
-  if (primary.ok) {
+  if (primary.ok || primary.status.code() == StatusCode::IoError) {
+    // A file that is only unavailable is not unusable. Going back to the older
+    // copy would lose what the newer one holds.
     return primary;
   }
 
@@ -458,6 +494,7 @@ SnapshotLoadResult read_snapshot(const std::string& path, const Policy& policy) 
     return primary;
   }
   fallback.primary_failed = true;
+  fallback.primary_code = primary.status.code();
   fallback.recovered_from_backup = true;
   fallback.detail = std::string{"primary snapshot unusable ("} + primary.status.to_string() +
                     "); recovered from backup";

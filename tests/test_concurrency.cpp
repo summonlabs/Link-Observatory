@@ -136,7 +136,7 @@ LO_TEST(concurrency, many_observers_never_see_a_torn_state) {
   for (int attempt = 0; attempt < 1000000 && readers_ready.load() < readers.size(); ++attempt) {
     std::this_thread::yield();
   }
-  LO_CHECK_EQ(readers_ready.load(), static_cast<std::uint64_t>(readers.size()));
+  LO_CHECK_EQ(readers_ready.load(), readers.size());
 
   StreamPosition position{};
   Nanos observed = kBaseInstant;

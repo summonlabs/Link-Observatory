@@ -37,6 +37,12 @@ class WorkerPool {
   [[nodiscard]] Status start(Handler handler);
   [[nodiscard]] bool running() const;
 
+  /// True on the threads of this pool. They must not wait for the pool.
+  [[nodiscard]] bool on_worker_thread() const noexcept;
+
+  /// Blocks until everything submitted before the call has been handled.
+  void settle();
+
   /// Route for a source name. Deterministic across processes and runs.
   [[nodiscard]] std::size_t route_of(std::string_view source_name) const;
 

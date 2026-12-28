@@ -19,7 +19,32 @@ namespace {
   return hash;
 }
 
+/// The pool the current thread works for, if any.
+thread_local const WorkerPool* current_pool = nullptr;
+
 }  // namespace
+
+bool WorkerPool::on_worker_thread() const noexcept { return current_pool == this; }
+
+void WorkerPool::settle() {
+  // One marker behind the pending work of every worker. A marker that a closed
+  // queue refuses counts as arrived: that worker is being joined.
+  auto completion = std::make_shared<BatchCompletion>();
+  auto remaining = std::make_shared<std::atomic<std::size_t>>(workers_.size());
+  const auto arrive = [remaining, completion]() {
+    if (remaining->fetch_sub(1U) == 1U) {
+      completion->signal();
+    }
+  };
+  for (std::size_t route = 0; route < workers_.size(); ++route) {
+    Batch marker{};
+    marker.on_applied = arrive;
+    if (!submit(route, std::move(marker)).ok()) {
+      arrive();
+    }
+  }
+  completion->wait();
+}
 
 WorkerPool::WorkerPool(std::size_t worker_count, std::size_t queue_capacity) {
   const std::size_t count = worker_count == 0U ? 1U : worker_count;
@@ -43,9 +68,11 @@ Status WorkerPool::start(Handler handler) {
   running_ = true;
   for (std::size_t index = 0; index < workers_.size(); ++index) {
     Worker& worker = workers_[index];
+    worker.queue->reopen();
     const std::string thread_name = std::string{"ingest-"} + to_dec(index);
     worker.thread = std::thread([this, &worker, thread_name]() {
       set_current_thread_name(thread_name);
+      current_pool = this;
       Batch batch{};
       while (worker.queue->pop(batch)) {
         // The completion callback is taken out of the batch before the handler
@@ -75,7 +102,7 @@ std::size_t WorkerPool::route_of(std::string_view source_name) const {
   if (workers_.empty()) {
     return 0U;
   }
-  return static_cast<std::size_t>(route_hash(source_name) % workers_.size());
+  return route_hash(source_name) % workers_.size();
 }
 
 Status WorkerPool::submit(std::size_t route, Batch batch) {

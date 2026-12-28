@@ -37,9 +37,30 @@ void TransitionLog::record(TransitionEvent event) {
   global_.push_back(std::move(event));
   ++total_records_;
   while (global_.size() > limits_.max_total_transitions) {
+    // The total bound holds for the per-link history as well. An event the link
+    // had to drop before was counted then.
+    const auto owner = per_link_.find(global_.front().link);
+    if (owner != per_link_.end() && owner->second.front().id == global_.front().id) {
+      owner->second.pop_front();
+      dropped_ += 1U;
+      if (owner->second.empty()) {
+        per_link_.erase(owner);
+      }
+    }
     global_.pop_front();
-    dropped_ += 1U;
   }
+}
+
+std::vector<TransitionEvent> TransitionLog::retained() const {
+  return std::vector<TransitionEvent>(global_.begin(), global_.end());
+}
+
+void TransitionLog::restore(const std::vector<TransitionEvent>& events, std::uint64_t dropped) {
+  clear();
+  for (const TransitionEvent& event : events) {
+    record(event);
+  }
+  dropped_ = dropped;
 }
 
 std::vector<TransitionEvent> TransitionLog::for_link(LinkId link, std::size_t limit) const {

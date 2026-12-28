@@ -103,7 +103,11 @@ Result<MetricKey> MetricKey::parse(std::string_view text) {
       }
     } else if (part == 1U) {
       if (!parse_direction(token, key.direction)) {
-        return failure<MetricKey>(StatusCode::Unsupported, "unknown metric direction");
+        // Both optional parts may be absent, so the class can follow the family.
+        if (!parse_error_class(token, key.error_class)) {
+          return failure<MetricKey>(StatusCode::Unsupported, "unknown metric direction");
+        }
+        ++part;
       }
     } else if (part == 2U) {
       if (!parse_error_class(token, key.error_class)) {

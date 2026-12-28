@@ -2,32 +2,25 @@
 
 #include "linkobs/core/text.hpp"
 
+#include <limits>
+
 namespace linkobs {
+
+Duration age_at(TimePoint instant, TimePoint now, bool& ahead) noexcept {
+  if (instant > now) {
+    ahead = true;
+    return Duration{};
+  }
+  // An instant too far back for the difference to be represented is as old as
+  // anything can be. It is not a clock running backwards.
+  const Checked<Duration> age = difference(now, instant);
+  return age.ok ? age.value : Duration::from_nanos(std::numeric_limits<Nanos>::max());
+}
 
 AgeReport age_evidence(const Evidence& evidence, TimePoint now) noexcept {
   AgeReport report{};
-  const Checked<Duration> observed = difference(now, evidence.observation.observed_at);
-  const Checked<Duration> received = difference(now, evidence.observation.received_at);
-
-  if (observed.ok && observed.value.is_negative()) {
-    report.backwards_clock = true;
-    report.observed_age = Duration{};
-  } else if (observed.ok) {
-    report.observed_age = observed.value;
-  } else {
-    report.backwards_clock = true;
-    report.observed_age = Duration{};
-  }
-
-  if (received.ok && received.value.is_negative()) {
-    report.backwards_clock = true;
-    report.received_age = Duration{};
-  } else if (received.ok) {
-    report.received_age = received.value;
-  } else {
-    report.backwards_clock = true;
-    report.received_age = Duration{};
-  }
+  report.observed_age = age_at(evidence.observation.observed_at, now, report.backwards_clock);
+  report.received_age = age_at(evidence.observation.received_at, now, report.backwards_clock);
   return report;
 }
 

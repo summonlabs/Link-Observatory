@@ -39,6 +39,9 @@ struct AgeReport {
   bool backwards_clock{false};
 };
 
+/// Age of an instant, never negative. `ahead` is set when it lies after `now`.
+[[nodiscard]] Duration age_at(TimePoint instant, TimePoint now, bool& ahead) noexcept;
+
 /// Ages a piece of evidence against an explicit instant.
 [[nodiscard]] AgeReport age_evidence(const Evidence& evidence, TimePoint now) noexcept;
 

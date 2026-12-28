@@ -49,14 +49,14 @@ int run_serve(const Context& context) {
   options.allow_non_loopback = context.options.has("allow-non-loopback");
   options.port_file = context.options.get_or("port-file", "");
   options.max_connections =
-      static_cast<std::size_t>(context.options.get_u64("max-connections", 8U));
+      context.options.get_u64("max-connections", 8U);
   options.connection_limit =
-      static_cast<std::size_t>(context.options.get_u64("connection-limit", 0U));
+      context.options.get_u64("connection-limit", 0U);
   options.max_payload_bytes =
-      static_cast<std::size_t>(context.options.get_u64("max-payload", 1024U * 1024U));
+      context.options.get_u64("max-payload", 1024U * 1024U);
 
   RuntimeConfig config = make_config(context, db, true, false);
-  config.workers = static_cast<std::size_t>(context.options.get_u64("workers", 1U));
+  config.workers = context.options.get_u64("workers", 1U);
   Observatory observatory(std::move(config), make_clock(context));
   const Status started = observatory.start();
   if (!started.ok() && started.code() != StatusCode::NotFound) {
